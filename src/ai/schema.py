@@ -1317,9 +1317,39 @@ class CwSceneItem(BaseModel):
         return _as_str(v)[:160]
 
 
+class CwRegressionSceneItem(BaseModel):
+    """codewatch B 号位（结构化）：一条基于本次代码改动的可执行回归场景。
+
+    模型只产字段级结论：前置数据 / 操作 / 预期结果 / 依据。
+    编号、去重、投影到接口、拼成一行文本、写报告全部由本地确定性完成。
+    """
+
+    idx: int = -1
+    precondition: str = ''
+    action: str = ''
+    expected: str = ''
+    basis: str = ''
+
+    @field_validator('idx', mode='before')
+    @classmethod
+    def _idx(cls, v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return -1
+
+    @field_validator('precondition', 'action', 'expected', 'basis', mode='before')
+    @classmethod
+    def _text(cls, v):
+        return _as_str(v)[:200]
+
+
 REQUIRED_FIELDS = {
     CwImpactReviewItem: [],
     CwSceneItem: [('scene', '缺少场景文本')],
+    # 不强制 basis：模型没写依据不该把一条好场景整条丢掉，由本地回填 hints 兜底。
+    CwRegressionSceneItem: [('precondition', '缺少前置数据'), ('action', '缺少操作'),
+                            ('expected', '缺少预期结果')],
     CaseDraftItem: [('function_point', '缺少功能点'), ('steps', '缺少操作步骤'),
                     ('expected_result', '缺少预期结果')],
     # 接口场景：只强制 scene_name + 有断言。

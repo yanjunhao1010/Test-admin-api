@@ -200,11 +200,10 @@ def build_context(repo, ref, project_type=AUTO):
         ctx['controller_root'] = _controller_root(all_paths)
         ctx['php_routes'] = parse_php_routes(route_sources, ctx['controller_root'],
                                              set(all_paths))
-        names = set()
-        for text in sources.values():
-            for nm in re.finditer(r'(?im)^\s*class\s+([A-Za-z_]\w*Validate)\b', text):
-                names.add(nm.group(1))
-        ctx['validate_names'] = names
+        # 验证器索引按「命名空间路径」建，不能按类名建：
+        # 不同目录下同名验证器（CreatorExtractValidate 在 api/tangmi 与 merchant
+        # 各有一份）按类名索引会互相覆盖，取到错的那份字段集。
+        ctx['validate_registry'] = _build_validate_registry(all_paths, sources)
     return ctx
 
 
@@ -310,6 +309,76 @@ def _calls(text, php=True):
     return out
 
 
+def _strip_head(body):
+    """切掉函数头（到第一个 `{` 为止），避免 `function apply(` 被 _calls 当成本函数调用。
+
+    以前为了防止这类自环，ProjectIndex 直接按 `name == fi.name` 过滤整个调用名，
+    结果把 `controller::apply()` 里真实的 `$this->services->apply()` 一起删掉（#14）。
+    """
+    i = body.find('{')
+    return body[i + 1:] if i >= 0 else body
+
+
+_PHP_VAR_PROP = re.compile(
+    r'(?is)@var\s+([A-Za-z_\\]\w*)[^@]{0,160}?\$\s*([A-Za-z_]\w*)\s*;')
+_PHP_CTOR = re.compile(r'(?i)function\s+__construct\s*\(([^)]*)\)')
+_PHP_TYPED_VAR = re.compile(r'([A-Za-z_\\]\w*)\s+\$([A-Za-z_]\w*)')
+_PHP_RECV_CALL = re.compile(r'\$this->([A-Za-z_]\w*)->\s*([A-Za-z_]\w*)\s*\(')
+_PHP_STATIC_CALL = re.compile(r'\b([A-Za-z_]\w*)::\s*([A-Za-z_]\w*)\s*\(')
+_JAVA_RECV_CALL = re.compile(r'\b([A-Za-z_]\w*)\.\s*([A-Za-z_]\w*)\s*\(')
+
+
+def _php_receiver_types(src):
+    """{属性名: 短类名}，依据 `@var` 注解与构造函数类型注入。"""
+    out = {}
+    for m in _PHP_VAR_PROP.finditer(src):
+        out[m.group(2)] = m.group(1).split('\\')[-1]
+    cm = _PHP_CTOR.search(src)
+    if cm:
+        for m in _PHP_TYPED_VAR.finditer(cm.group(1)):
+            out.setdefault(m.group(2), m.group(1).split('\\')[-1])
+    return out
+
+
+def _php_receiver_decl(src):
+    """把类型声明原文留作 AI 复核证据（@var / 构造注入行）。"""
+    out = []
+    for line in src.splitlines():
+        s = line.strip()
+        if '@var' in s or 'function __construct' in s:
+            out.append(s[:160])
+        if len(out) >= 2:
+            break
+    return ' | '.join(out)
+
+
+def _typed_calls(text, receiver_types, php=True, owner_class=''):
+    """产出 `Class::method` 形式的调用边；解析不出 receiver 类的调用不产出。
+
+    这是区分「同名不同类」的关键：`$this->services->apply()` 在 CreatorExtract
+    里是 CreatorExtractServices::apply，在 Creator 里才是 CreatorServices::apply。
+    """
+    out = set()
+    if php:
+        for m in _PHP_RECV_CALL.finditer(text):
+            cls = (receiver_types or {}).get(m.group(1))
+            if cls:
+                out.add('%s::%s' % (cls, m.group(2)))
+        for m in _PHP_STATIC_CALL.finditer(text):
+            cls = m.group(1)
+            if cls.lower() in ('self', 'static', 'parent'):
+                cls = owner_class or cls
+            out.add('%s::%s' % (cls, m.group(2)))
+    else:
+        for m in _JAVA_RECV_CALL.finditer(text):
+            cls = (receiver_types or {}).get(m.group(1))
+            if not cls and m.group(1)[:1].isupper():
+                cls = m.group(1)
+            if cls:
+                out.add('%s::%s' % (cls, m.group(2)))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # PHP（ThinkPHP 6 风格）
 # ---------------------------------------------------------------------------
@@ -348,9 +417,56 @@ def _controller_root(paths):
     return sorted(roots)[0] if roots else ''
 
 
+_PHP_USE_RE = re.compile(
+    r'(?im)^\s*use\s+(?!function\b|const\b)([A-Za-z_\\][\w\\]*)\s*'
+    r'(?:as\s+([A-Za-z_]\w*))?\s*;')
+# ThinkPHP 常见写法：Route::post('album/create_by_code', Album::class . '/createByCode')
+# verb_re 的第三组会截出 `Album::class . '/createByCode'`，这里把它还原成
+# 「完整类名 + 方法名」，再由 parse_php_routes 用提交树定位真实 controller 文件。
+_PHP_CLASS_TARGET_RE = re.compile(
+    r"^\s*([A-Za-z_]\w*)::class\s*\.\s*['\"]\s*[/@]?([^'\"]+?)\s*['\"]\s*$")
+
+
+def _php_imports(src):
+    """收集路由文件的 `use` 短类名 → 完整命名空间（支持 `use X as Y;`）。"""
+    out = {}
+    for line in (src or '').splitlines():
+        m = _PHP_USE_RE.match(line)
+        if m:
+            full = m.group(1).lstrip('\\')
+            out[m.group(2) or full.split('\\')[-1]] = full
+    return out
+
+
+def _class_to_file(full_ns, root, known_files=None):
+    """把 `app\\controller\\api\\tangmi\\Album` 映射到提交树里真实存在的文件。
+
+    只认 controller_root 之下的路径；映射不到就返回空串（宁可漏挂路由，
+    也不要像旧实现那样把 `Album::class` 拼成不存在的垃圾文件，污染 by_controller）。
+    """
+    segs = [s for s in (full_ns or '').replace('\\', '/').split('/') if s]
+    low = [s.lower() for s in segs]
+    if 'controller' in low:
+        segs = segs[low.index('controller') + 1:]
+    if not segs or not root:
+        return ''
+    rel = '/'.join(segs) + '.php'
+    cand = root.rstrip('/') + '/' + rel
+    if not known_files:
+        return cand
+    if cand in known_files:
+        return cand
+    # 命名空间段与目录大小写不完全一致时，按路径后缀做一次兜底
+    for p in known_files:
+        if p.lower().endswith('/' + rel.lower()):
+            return p
+    return ''
+
+
 def _parse_route_file(src, path):
     """解析 Route::group(...) 嵌套 + Route::get/post(...) 定义。"""
     stack, routes = [], []
+    imports = _php_imports(src)
     group_open = re.compile(r"(?i)Route::group\s*\(\s*(?:['\"]([^'\"]*)['\"])?")
     verb_re = re.compile(
         r"(?i)Route::(get|post|put|delete|patch|any|rule|options|head)\s*\(\s*"
@@ -368,11 +484,23 @@ def _parse_route_file(src, path):
             parts = tuple(g['path'] for g in stack if g['path']) + (vm.group(2).strip('/'),)
             url = '/' + '/'.join(p for p in parts if p)
             url = re.sub(r':([A-Za-z_]\w*)', r'{\1}', url)
+            raw = vm.group(3).strip()
+            cm = _PHP_CLASS_TARGET_RE.match(raw)
+            class_ref = None
+            if cm:
+                alias, action = cm.group(1), cm.group(2).lstrip('/@').strip()
+                class_ref = {'full': imports.get(alias, ''), 'alias': alias,
+                             'action': action}
+                target = raw
+            else:
+                target = raw.strip("'\"")
             rec = {
                 'url': url, 'method': PHP_VERBS.get(vm.group(1).lower(), 'ANY'),
-                'target': vm.group(3).strip().strip("'\""),
+                'target': target,
                 'line': lineno, 'file': path, 'prefix': None, 'text': line.strip(),
             }
+            if class_ref:
+                rec['class_ref'] = class_ref
             (stack[-1]['routes'] if stack else routes).append(rec)
             continue
         if close_re.match(line):
@@ -439,6 +567,16 @@ def parse_php_routes(route_sources, controller_root, known_files=None):
         all_routes.extend(_parse_route_file(src, path))
     by_controller = defaultdict(list)
     for r in all_routes:
+        cref = r.get('class_ref')
+        if cref:
+            # `Foo::class . '/action'` 由 use 语句还原成真实 controller；
+            # 还原失败就跳过，绝不挂到 `Foo::class` 拼出来的垃圾 key 上。
+            cfile = _class_to_file(cref['full'], controller_root, known_files)
+            action = cref['action']
+            r['controller_file'], r['action'] = cfile, action
+            if cfile:
+                by_controller[(cfile, action)].append(r)
+            continue
         cfile, action = _resolve_target(r['target'], r.get('prefix'),
                                         controller_root, known_files)
         r['controller_file'], r['action'] = cfile, action
@@ -487,12 +625,29 @@ def _php_params(args_text, body):
         if re.search(r'(?i)(Services?|Dao|Model|App|Request|Controller|Validate)$', name):
             continue
         add(name)
-    for m in re.finditer(r"(?i)(?:request|input)\s*(?:->|\.)?\s*param\s*\(\s*\[([^\]]*)\]",
-                         body or ''):
-        for q in re.findall(r"['\"]([A-Za-z_]\w*)['\"]", m.group(1)):
-            add(q)
-    for m in re.finditer(r"(?i)param\s*\(\s*['\"]([A-Za-z_]\w*)['\"]\s*\)", body or ''):
+    # params([['task_id', 0], ['name', ''], ...]) / param(['a', 'b'])
+    # 旧实现只认一层方括号，遇到嵌套数组（ThinkPHP 常见的 [name, default] 写法）
+    # 会在第一个 ] 处截断；且 params 的 s 未被接受，整段漏掉。
+    # 用 re.S 跨行 + 非贪婪匹配到最近的 ])，再分别取嵌套/平铺两种写法的字段名。
+    # 允许 ] 后还有第二参数：params(['start', 'stop'], true) / params([...], true)
+    for m in re.finditer(r"(?i)\bparams?\s*\(\s*\[(?P<list>.+?)\]\s*(?:,[^)]*)?\)",
+                         body or '', re.S):
+        chunk = m.group('list')
+        for q in re.finditer(r"\[\s*['\"]([A-Za-z_]\w*)['\"]\s*,", chunk):
+            add(q.group(1))
+        for q in re.finditer(r"['\"]([A-Za-z_]\w*)['\"]", chunk):
+            add(q.group(1))
+    # param('task_id', 0) / param('task_id') / input('task_id', 'x')
+    # 旧实现要求引号后紧跟 ')'，带默认值第二参数的写法（本项目最常见）全部漏掉，
+    # 例如 accept() 的 $this->request->param('task_id', 0) 就因此解析不出 task_id。
+    for m in re.finditer(r"(?i)\bparam\s*\(\s*['\"]([A-Za-z_]\w*)['\"]", body or ''):
         add(m.group(1))
+    # 框架分页辅助方法：[$page, $limit] = $this->getPage();（仓库 400+ 处）
+    # HTTP 参数名固定是 page / limit，与局部变量名无关（有的写成 $listRows），
+    # 所以不能按变量名推断，必须固定写死这两个名字。
+    if re.search(r'(?i)->\s*getPage\s*\(', body or ''):
+        add('page', 'int')
+        add('limit', 'int')
     return out[:12]
 
 
@@ -510,7 +665,9 @@ def _validate_meta(rule_text):
             meta['constraints']['ge'] = r.split(':', 1)[1]
         elif low.startswith('in:'):
             meta['enum'] = [v for v in r.split(':', 1)[1].split(',') if v]
-        elif low in ('integer', 'number', 'float', 'int'):
+        elif low == 'float':
+            meta['type'] = 'float'
+        elif low in ('integer', 'number', 'int'):
             meta['type'] = 'int'
         elif low in ('array', 'list'):
             meta['type'] = 'list'
@@ -520,10 +677,19 @@ def _validate_meta(rule_text):
 
 
 def _php_class_rules(src, class_name):
+    """解析 ThinkPHP 验证器的 $rule 全量规则与 $scene 场景分组。
+
+    返回 (fields, field_meta, scenes)：
+      scenes = {'album': ['task_id', 'name', ...], 'sign': [...], ...}
+
+    ThinkPHP 同一个验证器类可用 scene('x') 切换不同字段集。只读 $rule 会把
+    CocreateValidate 的资质字段（qual_type/...）当成 album_create 的入参——
+    该方法实际调用 scene('album')，字段是 task_id/name/cover_code/...。
+    """
     m = re.search(r'(?is)protected\s+\$rule\s*=\s*\[(.*?)\]\s*;', src)
     fields, field_meta = {}, {}
     if not m:
-        return fields, field_meta
+        return fields, field_meta, {}
     for fm in re.finditer(r"['\"]([^'\"]+)['\"]\s*=>\s*['\"]([^'\"]*)['\"]", m.group(1)):
         key, rule = fm.group(1), fm.group(2)
         name = key.split('|')[0].strip()
@@ -531,20 +697,155 @@ def _php_class_rules(src, class_name):
             continue
         fields[name] = (rule, '')
         field_meta[name] = _validate_meta(rule)
-    return fields, field_meta
+
+    scenes = {}
+    sm = re.search(r'(?is)protected\s+\$scene\s*=\s*\[(.*?)\]\s*;', src)
+    if sm:
+        for one in re.finditer(r"['\"]([A-Za-z_]\w*)['\"]\s*=>\s*\[([^\]]*)\]",
+                               sm.group(1), re.S):
+            scenes[one.group(1)] = re.findall(r"['\"]([A-Za-z_]\w*)['\"]", one.group(2))
+    return fields, field_meta, scenes
 
 
-def _guess_validate(body, class_name, ctx):
-    m = re.search(r'\b([A-Za-z_]\w*Validate)::class', body or '')
-    if m:
-        return m.group(1)
-    m = re.search(r"(?i)validate\s*\([^)]*['\"]([A-Za-z_]\w*Validate)['\"]", body or '')
-    if m:
-        return m.group(1)
-    if class_name:
-        guess = class_name + 'Validate'
-        if guess in (ctx.get('validate_names') or set()):
-            return guess
+def _php_validate_scene(body):
+    """从控制器方法体提取 $validate->scene('album') 的场景名。
+
+    没有显式 scene() 调用（直接 check）时返回 ''，表示使用 $rule 全量字段。
+    """
+    m = re.search(r"->\s*scene\s*\(\s*['\"]([A-Za-z_]\w*)['\"]\s*\)", body or '')
+    return m.group(1) if m else ''
+
+
+# ---------------------------------------------------------------------------
+# PHP 验证器归属：按证据链解析，不靠类名猜
+# ---------------------------------------------------------------------------
+# 旧实现：拿不到证据时退化成「控制器类名 + Validate」，只要全仓存在同名类就
+# 挂上去。实测 66 次按名猜测里 61 次目录不符、53 个控制器全部跨目录误配
+# （admin/activity/Order.php 被挂到 api/tangmi/OrderValidate.php，字段完全无关）。
+# 正确做法是只认代码里能查到的归属证据，认不出就不挂（宁可少给字段，不给错字段）。
+_PHP_USE_IMPORT = re.compile(
+    r'(?im)^\s*use\s+(?P<fqcn>[A-Za-z_][\w\\]*(?:\\[A-Za-z_]\w*)*)\s*'
+    r'(?:as\s+(?P<alias>[A-Za-z_]\w*))?\s*;')
+
+
+def _php_validate_ns(file_path):
+    """从验证器文件路径推出命名空间相对路径。
+
+    server/app/validate/api/tangmi/OrderValidate.php -> api/tangmi/OrderValidate
+    """
+    p = (file_path or '').replace('\\', '/')
+    i = p.lower().find('/validate/')
+    if i < 0:
+        return ''
+    rest = p[i + len('/validate/'):]
+    if rest.lower().endswith('.php'):
+        rest = rest[:-4]
+    return rest.replace('/', '\\')
+
+
+def _build_validate_registry(all_paths, sources):
+    """建立「验证器命名空间 -> 文件」与「类名 -> 命名空间列表」两张索引。
+
+    返回：
+      by_ns: {'api\\tangmi\\OrderValidate': 'server/app/validate/api/tangmi/OrderValidate.php'}
+      by_class: {'OrderValidate': ['api\\tangmi\\OrderValidate', ...]}
+      files:   {文件路径: 源码}   （仅验证器目录下的文件）
+    """
+    by_ns, by_class, files = {}, {}, {}
+    for path in all_paths or []:
+        ns = _php_validate_ns(path)
+        if not ns:
+            continue
+        if path not in sources:
+            continue  # 未进入索引范围（超出 MAX_INDEX_FILES）就不参与归属判定
+        by_ns[ns] = path
+        files[path] = sources.get(path) or ''
+        stem = ns.rsplit('\\', 1)[-1]
+        by_class.setdefault(stem, []).append(ns)
+    return {'by_ns': by_ns, 'by_class': by_class, 'files': files}
+
+
+def _php_use_map(src):
+    """解析文件头部的 use 导入，返回 {短名: 完整命名空间}（只保留验证器相关）。
+
+    use app\\validate\\api\\tangmi\\OrderValidate;  ->  {'OrderValidate': 'app\\validate\\api\\tangmi\\OrderValidate'}
+    """
+    out = {}
+    for m in _PHP_USE_IMPORT.finditer(src or ''):
+        fqcn = m.group('fqcn')
+        if '\\validate\\' not in fqcn.lower() and not fqcn.lower().endswith('\\validate'):
+            continue
+        short = m.group('alias') or fqcn.rsplit('\\', 1)[-1]
+        out[short] = fqcn
+    return out
+
+
+def _resolve_php_validate(body, args_text, class_name, ctx, use_map):
+    """解析某个控制器方法实际使用的验证器。
+
+    证据从强到弱：
+      1. 方法签名类型标注   create(AlbumValidate $validate)
+      2. 方法体 ::class      AlbumValidate::class
+      3. 方法体 new          new AlbumValidate()
+      4. validate('XxxValidate')
+      5. 控制器 use 导入的唯一验证器（仅当该方法确实有 scene/check 校验动作）
+
+    返回「验证器目录下的相对命名空间」（如 api\\tangmi\\OrderValidate），
+    同一短类名在不同目录下有多份时靠它消歧；返回 '' 表示证据不足，不挂任何验证器。
+    """
+    reg = ctx.get('validate_registry') or {}
+    by_class = reg.get('by_class') or {}
+
+    def _pick(short):
+        """短类名 -> 唯一命名空间（同名多份且无法消歧时返回 ''）。"""
+        cands = by_class.get(short) or []
+        if not cands:
+            return ''
+        if len(cands) == 1:
+            return cands[0]
+        # 同名多份：靠控制器 use 导入的命名空间消歧
+        fqcn = (use_map or {}).get(short)
+        if fqcn:
+            tail = fqcn.split('validate\\')[-1] if 'validate\\' in fqcn.lower() else fqcn
+            tail = tail.lower()
+            hit = [ns for ns in cands if ns.lower() == tail]
+            if len(hit) == 1:
+                return hit[0]
+        return ''  # 认不准就不认
+
+    def _first(patterns, text):
+        for pat in patterns:
+            m = re.search(pat, text or '')
+            if m:
+                ns = _pick(m.group(1))
+                if ns:
+                    return ns
+        return ''
+
+    # 1) 方法签名类型标注：public function create(AlbumValidate $validate)
+    ns = _first([r'([A-Za-z_]\w*Validate)\s+\$[A-Za-z_]\w*'], args_text)
+    if ns:
+        return ns
+    # 2) ::class
+    ns = _first([r'\b([A-Za-z_]\w*Validate)\s*::\s*class'], body)
+    if ns:
+        return ns
+    # 3) new XxxValidate()
+    ns = _first([r'\bnew\s+([A-Za-z_]\w*Validate)\s*\('], body)
+    if ns:
+        return ns
+    # 4) validate('XxxValidate')
+    ns = _first([r"(?i)validate\s*\(\s*['\"]([A-Za-z_]\w*Validate)['\"]"], body)
+    if ns:
+        return ns
+
+    # 5) 只有 ->scene()/->check() 校验动作时，用控制器 use 导入里唯一的验证器。
+    #    控制器导入了多个验证器说明本方法可能用其中任一个，认不准就不挂。
+    if re.search(r'->\s*(scene|check|rule|message)\s*\(', body or ''):
+        imported = list((use_map or {}).keys())
+        if len(imported) == 1:
+            return _pick(imported[0])
+
     return ''
 
 
@@ -565,7 +866,9 @@ def parse_php_module(src, path, ctx, known=None):
                 body_dump=norm_text(r.get('text') or '', php=True),
                 calls=set(), tables=set(), sql_by_table={}, params=[],
                 is_route=True, methods=(r['method'],),
-                path=r['url'], full_path=r['url'], router_var='')
+                path=r['url'], full_path=r['url'], router_var='',
+                route_evidence={'file': path, 'line': r['line'],
+                                'text': (r.get('text') or '')[:200]})
             info.routes.append(fi)
         # 路由文件里没解析出 Route::* 时，按普通函数记录，仍能被 diff 检出
         if not info.routes:
@@ -575,15 +878,22 @@ def parse_php_module(src, path, ctx, known=None):
 
     cm = re.search(r'(?im)^\s*(?:final\s+|abstract\s+)?class\s+([A-Za-z_]\w*)', src)
     class_name = cm.group(1) if cm else ''
+    recv_types = _php_receiver_types(src)
+    recv_decl = _php_receiver_decl(src)
+    use_map = _php_use_map(src)
+    vreg = ctx.get('validate_registry') or {}
     for b in _blocks(src, True, PHP_FUNC_HEAD):
         body = b['body']
+        body_calls = _strip_head(body)
         sql_map = _php_sql_by_table(body)
         fi = A.FuncInfo(
             file=path, qual=b['name'], name=b['name'],
             lineno=b['lineno'], end_lineno=b['end_lineno'],
             args=b['args'], body_dump=norm_text(body, php=True),
-            calls=_calls(body), tables=set(sql_map), sql_by_table=sql_map,
-            params=[])
+            calls=_calls(body_calls), tables=set(sql_map), sql_by_table=sql_map,
+            params=[], owner_class=class_name,
+            typed_calls=_typed_calls(body_calls, recv_types, True, class_name),
+            receiver_types=recv_types, receiver_decl=recv_decl)
         hit = by_ctrl.get((path, b['name']))
         if hit:
             r = hit[0]
@@ -592,18 +902,31 @@ def parse_php_module(src, path, ctx, known=None):
             fi.path = r['url']
             fi.full_path = r['url']
             fi.params = _php_params(b['args'], body)
-            fi.body_model = _guess_validate(body, class_name, ctx)
+            # 请求体验证器：只认代码里查得到的归属证据，认不出就不挂
+            # （旧实现按「控制器类名 + Validate」猜，实测 53 个控制器全部跨目录误配）。
+            vns = _resolve_php_validate(body, b['args'], class_name, ctx, use_map)
+            if vns:
+                fi.body_model = vns.rsplit('\\', 1)[-1]
+                fi.body_model_file = (vreg.get('by_ns') or {}).get(vns, '')
+                # 同一验证器不同场景字段集不同，必须记下本方法用了哪个场景
+                fi.body_scene = _php_validate_scene(body)
+            # 保留「这条 URL 由哪个 controller 方法处理」的注册行原文，
+            # 供 AI 复核层把近似调用链变成可核对的证据。
+            fi.route_evidence = {
+                'file': r.get('file') or '', 'line': r.get('line') or 0,
+                'text': (r.get('text') or '')[:200],
+            }
         if fi.is_route:
             info.routes.append(fi)
         else:
             info.funcs[fi.qual] = fi
 
     if class_name:
-        fields, meta = _php_class_rules(src, class_name)
+        fields, meta, scenes = _php_class_rules(src, class_name)
         if fields:
             info.classes[class_name] = A.ClassInfo(
                 file=path, name=class_name, fields=fields,
-                bases=['Validate'], field_meta=meta)
+                bases=['Validate'], field_meta=meta, scenes=scenes)
     return info
 
 
@@ -720,6 +1043,10 @@ def parse_java_module(src, path, ctx, known=None):
         return info
 
     lines = src.splitlines()
+    recv_types = {m.group(2): m.group(1).split('.')[-1].split('<')[0].strip()
+                  for m in JAVA_FIELD.finditer(src)}
+    recv_decl = ' | '.join(m.group(0).strip()[:160]
+                           for m in list(JAVA_FIELD.finditer(src))[:3])
     for b in _blocks(src, False, JAVA_FUNC_HEAD):
         before = '\n'.join(lines[max(0, b['lineno'] - 12):b['lineno']])
         am = None
@@ -740,10 +1067,13 @@ def parse_java_module(src, path, ctx, known=None):
             file=path, qual=b['name'], name=b['name'],
             lineno=b['lineno'], end_lineno=b['end_lineno'],
             args=b['args'], body_dump=norm_text(b['body'], php=False),
-            calls=_calls(b['body'], php=False), tables=set(sql_map),
+            calls=_calls(_strip_head(b['body']), php=False), tables=set(sql_map),
             sql_by_table=sql_map, params=_java_params(b['args']),
             is_route=True, methods=(method,), path=sub, full_path=full,
-            router_var=class_name)
+            router_var=class_name, owner_class=class_name,
+            typed_calls=_typed_calls(_strip_head(b['body']), recv_types,
+                                     False, class_name),
+            receiver_types=recv_types, receiver_decl=recv_decl[:200])
         info.routes.append(fi)
     return info
 
@@ -768,8 +1098,9 @@ def parse_module(src, path, ctx, known, lang=None):
 def lang_notes(lang):
     """写进 Markdown 报告的「口径与局限」。"""
     common = [
-        '调用链：按函数名近似匹配（深度上限 3）；非 PYTHON 语言对 `list/detail/create` 等'
-        '通用方法名限流为最多 3 个路由并降级为「建议」，避免同名误连淹没报告。',
+        '调用链：按函数名近似匹配（深度上限 3）；PHP/JAVA 依据 `@var` / 构造函数注入解析调用点 receiver 的类名，'
+        '明确「同名不同类」的关联直接剔除、类型无法判定的保留并交由 AI 复核按「结论不可信」处理；'
+        '非 PYTHON 语言对 `list/detail/create` 等通用方法名限流为最多 3 个路由并降级为「建议」，避免同名误连淹没报告。',
     ]
     if lang == PHP:
         return [

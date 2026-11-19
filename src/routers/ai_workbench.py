@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import io
@@ -2946,6 +2947,132 @@ async def upload_requirement(request: Request, files: List[UploadFile] = File(..
         raise HTTPException(status_code=500, detail='上传解析失败：%s' % e)
 
 
+class PrdFormatReq(BaseModel):
+    text: str                              # 原始需求正文（前端已从粘贴框或文件读出）
+    title: Optional[str] = None            # 文档标题，留空则取正文首个标题行
+    model_id: Optional[int] = None         # 指定模型；None 走默认链 + fallback
+
+
+def _prd_title_from_text(text: str, fallback: str = '需求文档') -> str:
+    """从原始文本里提取一个作标题：优先首个 markdown 一级/二级标题，否则首行非空文本。"""
+    for line in (text or '').splitlines()[:20]:
+        s = line.strip()
+        m = re.match(r'^#{1,2}\s+(.*)$', s)
+        if m and m.group(1).strip():
+            return m.group(1).strip()[:200]
+        if s and not re.match(r'^[\-\*]{3,}$', s):
+            return s[:200]
+    return fallback
+
+
+@router.post('/prd-format/tidy')
+def prd_format_tidy(request: Request, data: PrdFormatReq):
+    """把原始需求文本整理成规范 Markdown PRD（纯文本生成，不落库、不分析）。
+
+    只做整理并返回规范 md + 块统计，供前端预览；一键分析走 /requirement/create-from-text。
+    """
+    try:
+        uid = _uid(request)
+        raw = (data.text or '').strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail='需求正文不能为空')
+        title = (data.title or '').strip() or _prd_title_from_text(raw)
+        # 防超长输入烧额度：单篇原始正文上限 3 万字符（约 1.5 万字，足够一份大型 PRD）
+        if len(raw) > 30000:
+            raise HTTPException(status_code=400, detail='需求正文过长（上限 3 万字符），请精简后再整理')
+
+        with get_db_handler() as db:
+            result = runner.run_text(
+                db, uid,
+                biz_type='prd_format',
+                prompt_code='prd_format',
+                prompt_vars={'title': title, 'requirement': raw},
+                model_id=data.model_id,
+            )
+        content_md = (result.get('data') or {}).get('text') or ''
+        if not content_md.strip():
+            raise HTTPException(status_code=502, detail='模型未返回有效内容，请重试')
+
+        # 统计整理后能被系统解析的块数 / 空壳块，让用户直观看到是否满足 ≤20 块
+        blocks = docs_mod.split_blocks(content_md)
+        solid = [b for b in blocks if _block_has_body(b.get('text') or '')]
+        return _ok({
+            'title': title,
+            'content_md': content_md,
+            'blocks_total': len(blocks),
+            'blocks_solid': len(solid),
+            'within_limit': len(solid) <= 20,
+            'model': result.get('model'),
+            'usage': result.get('usage'),
+            'elapsed_ms': result.get('elapsed_ms'),
+            'masked_count': result.get('masked_count'),
+        }, '整理完成：%d 个实质块' % len(solid))
+    except HTTPException:
+        raise
+    except AIError as e:
+        _raise_ai(e)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail='PRD 整理失败：%s' % e)
+
+
+class ReqCreateFromTextReq(BaseModel):
+    title: Optional[str] = None            # 可留空：整理页标题框允许为空，由 _prd_title_from_text 从正文兜底
+    content: str                           # 整理后的规范 Markdown
+    project_id: Optional[int] = None
+    model_id: Optional[int] = None
+    stage: Optional[str] = None            # 不传=三阶段全跑
+
+
+@router.post('/requirement/create-from-text')
+def create_requirement_from_text(request: Request, data: ReqCreateFromTextReq):
+    """用一段（整理后的）文本直接建需求并提交异步分析，供整理页「一键分析」复用。
+
+    复用现有 req_type=2（纯文本粘贴）+ _run_async_requirement 后台任务，不重复分析逻辑。
+    """
+    try:
+        uid = _uid(request)
+        text = (data.content or '').strip()
+        if not text:
+            raise HTTPException(status_code=400, detail='整理后的需求文本不能为空')
+        stage = (data.stage or '').strip() or None
+        if stage and stage not in REQ_STAGES:
+            raise HTTPException(status_code=400, detail='未知阶段：%s' % stage)
+        want = [stage] if stage else list(REQ_STAGES)
+        title = (data.title or '').strip()[:200] or _prd_title_from_text(text)
+
+        with get_db_handler() as db:
+            # req_type=2 = 纯文本粘贴（表注释口径），无需走文件上传解析
+            req_id = _insert_id(
+                db,
+                'INSERT INTO ai_requirements (project_id, title, req_type, source_files, '
+                'content_text, source_images, img_count, status, run_by) '
+                'VALUES (%s,%s,2,%s,%s,NULL,0,0,%s)',
+                (data.project_id, title, json.dumps([], ensure_ascii=False), text, uid))
+
+            # 提交前回收僵尸任务（与 analyse-async 同口径），避免僵尸被复用
+            db.execute_update(
+                "UPDATE ai_async_tasks SET status = 3, error_msg = '任务无响应已超时，请重新提交', "
+                "cur_batch = '已超时', finish_time = NOW(), update_time = NOW() "
+                "WHERE status IN (0, 1) AND update_time < DATE_SUB(NOW(), INTERVAL 20 MINUTE)")
+
+            task_id = uuid.uuid4().hex
+            db.execute_update(
+                'INSERT INTO ai_async_tasks (task_id, requirement_id, stages, status, '
+                'progress, run_by, model_id, create_time) VALUES (%s,%s,%s,0,0,%s,%s,NOW())',
+                (task_id, req_id, ','.join(want), uid, data.model_id))
+
+        threading.Thread(target=_run_async_requirement,
+                         args=(task_id, uid, req_id, want, data.model_id),
+                         daemon=True).start()
+        return _ok({'requirement_id': req_id, 'task_id': task_id, 'status': 0,
+                    'title': title, 'stages': want, 'total_stage': len(want)},
+                   '已提交，正在后台分析')
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail='提交分析失败：%s' % e)
+
+
 @router.get('/requirements')
 def list_requirements(request: Request, pageNo: int = 1, pageSize: int = 20):
     try:
@@ -3052,7 +3179,7 @@ def list_inflight(request: Request, biz_types: str = ''):
 class ReqAnalyseReq(BaseModel):
     requirement_id: int
     model_id: Optional[int] = None
-    max_blocks: int = 8        # 单次最多分析的章节块数，避免同步请求过长
+    max_blocks: int = 20       # 单次最多分析的章节块数（默认 20，仍受 20 封顶保护，避免超大文档请求过长；小块文档则全量分析不再截断）
     text_only: int = 0         # 1=直接粘贴的文本（不通过文件）
     stage: Optional[str] = None  # 决策①C：不传=一键跑全三阶段；传 decompose/extract/audit 只跑该阶段
 
@@ -3076,9 +3203,34 @@ REQ_STAGE_NAMES = {'decompose': '需求拆解', 'extract': '测试点提取', 'a
 REQ_STAGE_NO = {'decompose': 1, 'extract': 2, 'audit': 3}
 
 
+def _block_has_body(text: str) -> bool:
+    """判断切块是否含实质正文（排除纯标题 / 分隔线 / 空行）。
+
+    split_blocks 遇到 # 标题就 flush 成块，且标题行本身也进块，于是文档大标题、
+    纯章节标题会各自形成「只有标题没有正文」的空壳块。若照常送模型拆解，模型会把
+    大标题（如「共创功能」）误当成功能模块产出。这里在送入模型前过滤掉这类空壳块。
+    图片块不走此判断（另有图片文本 + images）。
+    """
+    if not text:
+        return False
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if re.match(r'^#{1,6}\s+', s):          # markdown 标题行
+            continue
+        if re.match(r'^(-{3,}|\*{3,}|_{3,})$', s):  # --- / *** / ___ 分隔线
+            continue
+        return True                              # 其余（表格、正文、引用说明等）算实质正文
+    return False
+
+
 def _load_req_blocks(db, req: Dict[str, Any], max_blocks: int):
     """切块 + 图片块，返回 (used_blocks, blocks_total, skipped)"""
     text_blocks = docs_mod.split_blocks(req.get('content_text') or '')
+    # 过滤空壳块：只有标题/分隔线、无实质正文的块不送模型，避免模型把文档大标题
+    # 当成功能模块拆解（如「# 糖米印记 · 共创功能」产出空的「共创功能」模块）。
+    text_blocks = [b for b in text_blocks if _block_has_body(b.get('text') or '')]
     raw_imgs = req.get('source_images') or '[]'
     try:
         img_list = json.loads(raw_imgs) if isinstance(raw_imgs, str) else (raw_imgs or [])
@@ -3089,7 +3241,7 @@ def _load_req_blocks(db, req: Dict[str, Any], max_blocks: int):
                      'text': '（本块为上传的图片，请直接分析下方图片，不要依赖文字说明）',
                      'images': [x['data_url']]} for x in img_list]
     blocks = text_blocks + image_blocks
-    used = blocks[:max(1, min(int(max_blocks or 8), 20))]
+    used = blocks[:max(1, min(int(max_blocks or 20), 20))]
     return used, len(blocks), max(0, len(blocks) - len(used))
 
 
@@ -3272,7 +3424,7 @@ def _req_stage_batch_count(db, req: Dict[str, Any], stage: str,
     """预估某阶段的总批次数（只用于算总进度，不影响执行）。"""
     if stage == 'decompose':
         try:
-            return max(1, len(_load_req_blocks(db, req, 8)[0]))
+            return max(1, len(_load_req_blocks(db, req, 20)[0]))
         except Exception:  # noqa: BLE001
             return 1
     if stage == 'extract':
@@ -3301,7 +3453,7 @@ def _run_async_requirement(task_id: str, uid: int, req_id: int,
             if not rows:
                 raise HTTPException(status_code=404, detail='需求文档不存在')
             req = rows[0]
-            used, blocks_total, skipped = _load_req_blocks(db, req, 8)
+            used, blocks_total, skipped = _load_req_blocks(db, req, 20)
             if not used:
                 raise HTTPException(status_code=400, detail='该需求文档没有正文也没有图片，无法分析')
             payload = _load_payload(db, req_id)
@@ -3409,7 +3561,7 @@ class ReqAnalyseAsync(BaseModel):
     requirement_id: int
     model_id: Optional[int] = None
     stage: Optional[str] = None       # 不传=三阶段全跑；传=decompose/extract/audit
-    max_blocks: int = 8
+    max_blocks: int = 20
 
 
 @router.post('/requirement/analyse-async')
@@ -3557,6 +3709,162 @@ def list_async_tasks(request: Request, limit: int = 10):
         raise HTTPException(status_code=500, detail='查询任务列表失败：%s' % e)
 
 
+def _merge_rule_list(a: List[Any], b: List[Any]) -> List[Any]:
+    """合并两个「规则对象列表」（explicit_rules / implicit_constraints，元素为
+    {content, evidence_type, source}），按 content 去重并保留顺序。
+
+    不能用集合去重：元素是 dict，不可哈希会抛 `unhashable type: 'dict'`。
+    兼容历史上纯字符串规则（兜底用字符串本身做 key）。
+    """
+    out: List[Any] = []
+    seen = set()
+    for r in list(a) + list(b):
+        if isinstance(r, dict):
+            key = (r.get('content') or '', r.get('evidence_type') or '', r.get('source') or '')
+        else:
+            key = (str(r), '', '')
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+#: 提取阶段传给模型的「已产出测试点标题」清单字符上限（控制 token，避免长需求爆输入）
+_EXISTING_POINTS_CHAR_LIMIT = 3500
+
+
+def _point_dedup_key(module: Any, title: Any):
+    """测试点归一化去重键 (module, title)：去大小写、空白与标点差异。
+
+    只用于「同模块内」去重——跨模块同标题可能是不同功能点的测试对象，不在此合并。
+    """
+    def norm(v):
+        s = v if isinstance(v, str) else ('' if v is None else str(v))
+        s = s.strip().lower()
+        return re.sub(r'[\s\W_]+', '', s)
+
+    return (norm(module), norm(title))
+
+
+def _dedup_test_points(items: List[Dict[str, Any]]):
+    """落库前按 (module, title) 归一化去重：保留首条，合并后续重复条的 dims（并集保序）
+    与 batch（取更严格的 A>B>C）。返回 (去重后列表, 被合并的重复条数)。不改动入参。
+    """
+    result: List[Dict[str, Any]] = []
+    index = {}
+    dup_count = 0
+    rank = {'A': 0, 'B': 1, 'C': 2}
+    for tp in items:
+        key = _point_dedup_key(tp.get('module'), tp.get('title'))
+        if key in index:
+            keep = index[key]
+            dup_count += 1
+            seen_dims = set(keep.get('dims') or [])
+            for d in (tp.get('dims') or []):
+                if d not in seen_dims:
+                    seen_dims.add(d)
+                    keep.setdefault('dims', []).append(d)
+            if rank.get(str(tp.get('batch') or '').upper(), 3) < rank.get(
+                    str(keep.get('batch') or '').upper(), 3):
+                keep['batch'] = tp.get('batch')
+            continue
+        keep = dict(tp)
+        keep['dims'] = list(tp.get('dims') or [])
+        index[key] = keep
+        result.append(keep)
+    return result, dup_count
+
+
+#: 近义去重：标题归一化相似度门槛。措辞差异（多一个「页」「长度」）但语义相同的合并阈值。
+_NEAR_DUP_RATIO = 0.93
+#: 区分性 token：数字/文件格式/方向边界/对立词。两侧集合不同 = 不同测试点，禁止合并。
+_NEAR_DUP_TOKEN_RE = re.compile(
+    r'\d+(?:\.\d+)?%?|jpg|jpeg|png|gif|bmp|webp|pdf|docx?|xlsx?|svg'
+    r'|高于|低于|大于|小于|超过|不足|最低|最高|上限|下限|多于|少于'
+    r'|正数|负数|增加|减少|非空|空闲|失败|成功|全部|部分|任一|每个|所有'
+    r'|元|分钟', re.I)
+
+
+def _near_point_norm(title: Any) -> str:
+    s = title if isinstance(title, str) else str(title or '')
+    return re.sub(r'[\s\W_]+', '', s.lower())
+
+
+def _near_point_tokens(title: Any):
+    return set(t.lower() for t in _NEAR_DUP_TOKEN_RE.findall(title or ''))
+
+
+def _near_dedup_test_points(items: List[Dict[str, Any]]):
+    """同模块内「措辞近义」去重（在精确去重之后跑）。
+
+    两条标题归一化后相似度 >= 0.93、dims 相同、且区分性 token 集合一致时视为同一测试点，
+    合并 dims（并集保序）/ batch（取严格档），保留先出现的一条并保持原顺序。
+
+    区分性 token 保护边界差异：jpg/png、填0/填正数、低于最低/高于最高等数字、格式、
+    方向词不同则不合并，避免误删真实测试点。返回 (去重后列表, 被合并条数)，不改入参。
+    """
+    reps_by_mod = {}
+    result: List[Dict[str, Any]] = []
+    merged_count = 0
+    rank = {'A': 0, 'B': 1, 'C': 2}
+    for tp in items:
+        mod_key = _point_dedup_key(tp.get('module'), '')[0]
+        reps = reps_by_mod.setdefault(mod_key, [])
+        nt = _near_point_norm(tp.get('title'))
+        toks = _near_point_tokens(tp.get('title'))
+        dims = set(tp.get('dims') or [])
+        hit = None
+        for rep in reps:
+            rt = rep['_norm']
+            if not nt or not rt or nt == rt:
+                continue  # 完全相等已由精确去重处理
+            if SequenceMatcher(None, rt, nt).ratio() < _NEAR_DUP_RATIO:
+                continue
+            if dims != rep['_dims'] or toks != rep['_toks']:
+                continue
+            hit = rep
+            break
+        if hit is None:
+            keep = dict(tp)
+            keep['dims'] = list(tp.get('dims') or [])
+            reps.append({'_norm': nt, '_dims': dims, '_toks': toks, '_tp': keep})
+            result.append(keep)
+        else:
+            merged_count += 1
+            keep = hit['_tp']
+            seen = set(keep.get('dims') or [])
+            for d in (tp.get('dims') or []):
+                if d not in seen:
+                    seen.add(d)
+                    keep.setdefault('dims', []).append(d)
+            if rank.get(str(tp.get('batch') or '').upper(), 3) < rank.get(
+                    str(keep.get('batch') or '').upper(), 3):
+                keep['batch'] = tp.get('batch')
+    return result, merged_count
+
+
+def _build_existing_points_hint(items: List[Dict[str, Any]]) -> str:
+    """把已产出的测试点标题压成给后续切片的去重上下文（带字符上限控 token）。"""
+    if not items:
+        return '（本批为首个切片，暂无已产出测试点）'
+    lines, total = [], 0
+    for tp in items:
+        m = str(tp.get('module') or '').strip()
+        t = str(tp.get('title') or '').strip()
+        if not t:
+            continue
+        line = '- %s：%s' % (m, t) if m else '- %s' % t
+        if total + len(line) > _EXISTING_POINTS_CHAR_LIMIT:
+            break
+        lines.append(line)
+        total += len(line)
+    shown = len(lines)
+    tail = '' if shown == len(items) else '\n（共 %d 条，此处仅列前 %d 条）' % (len(items), shown)
+    return '共 %d 条已产出测试点，请勿重复产出标题相同或实质相同的条目：\n%s%s' % (
+        len(items), '\n'.join(lines), tail)
+
+
 def _run_req_stage(db, uid: int, req: Dict[str, Any], used: List[Dict[str, Any]],
                    stage: str, payload: Dict[str, Any], model_id: Optional[int],
                    progress: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -3582,17 +3890,28 @@ def _run_req_stage(db, uid: int, req: Dict[str, Any], used: List[Dict[str, Any]]
     elapsed = 0
 
     if stage == 'decompose':
+        seen_module_names: List[str] = []
         for bi, b in enumerate(used):
             _tick(stage='decompose', done=bi, total=len(used),
                   desc='分析章节块「%s」' % (b.get('section_path') or '正文'))
+            existing_modules = ('\n'.join(seen_module_names)
+                               if seen_module_names
+                               else '（无，本块为首个章节，请按功能主体名正常拆解）')
             r = runner.run_structured(
                 db, uid, biz_type='req_decompose', prompt_code='req_decompose',
                 prompt_vars={'title': title,
                              'section_path': b.get('section_path') or '正文',
-                             'block_text': b.get('text') or ''},
+                             'block_text': b.get('text') or '',
+                             'existing_modules': existing_modules},
                 list_key='modules', item_model=schema_mod.ReqModule,
                 model_id=model_id, images=b.get('images'))
             items.extend(r['items'])
+            # 方案A：把本块新识别的模块名累积给后续块，约束命名一致性，
+            # 从源头避免同一功能在不同章节被起不同名字造成的近义重复。
+            for m in r['items']:
+                nm = (m.get('module') or '').strip()
+                if nm and nm not in seen_module_names:
+                    seen_module_names.append(nm)
             dropped.extend(r['dropped'])
             model_used = r['model']
             elapsed += r['elapsed_ms']
@@ -3614,9 +3933,14 @@ def _run_req_stage(db, uid: int, req: Dict[str, Any], used: List[Dict[str, Any]]
             k = m.get('module') or ''
             if k in merged:
                 t = merged[k]
+                # main_flow 是字符串列表，集合去重即可
                 t['main_flow'] = list({*(t.get('main_flow') or []), *(m.get('main_flow') or [])})
-                for f in ('explicit_rules', 'implicit_constraints'):
-                    t[f] = list({*(t.get(f) or []), *(m.get(f) or [])})
+                # explicit_rules / implicit_constraints 是对象列表（含 content/evidence_type/source），
+                # dict 不可哈希，改用 _merge_rule_list 按 content 去重保序
+                t['explicit_rules'] = _merge_rule_list(
+                    t.get('explicit_rules') or [], m.get('explicit_rules') or [])
+                t['implicit_constraints'] = _merge_rule_list(
+                    t.get('implicit_constraints') or [], m.get('implicit_constraints') or [])
             else:
                 merged[k] = dict(m)
         modules = list(merged.values())
@@ -3674,10 +3998,13 @@ def _run_req_stage(db, uid: int, req: Dict[str, Any], used: List[Dict[str, Any]]
                     if total == 1 else
                     '模块「%s」规则较多，已拆成 %d 份，这是第 %d 份，请只针对本份列出的规则产出测试点。'
                     % (mod_name, total, idx))
+            # 把前面各批已产出的测试点标题作为上下文传给本批，从源头抑制跨模块/跨切片重复
+            existing_hint = _build_existing_points_hint(items)
             try:
                 r = runner.run_structured(
                     db, uid, biz_type='req_extract', prompt_code='req_extract',
-                    prompt_vars={'title': title, 'modules_text': one[:6000], 'batch_hint': hint},
+                    prompt_vars={'title': title, 'modules_text': one[:6000],
+                                 'batch_hint': hint, 'existing_points': existing_hint},
                     list_key='test_points', item_model=schema_mod.StructuredTestPoint,
                     model_id=model_id)
             except AIError as e:
@@ -3697,17 +4024,28 @@ def _run_req_stage(db, uid: int, req: Dict[str, Any], used: List[Dict[str, Any]]
                 detail='全部 %d 个批次提取失败。首个原因：%s'
                        % (len(slices), per_module_errors[0]['error']))
 
+        # 代码端兜底（两级）：
+        # 1) 精确去重：同模块内 (module, title) 归一化完全相同；
+        # 2) 近义去重：措辞差异（多「页」「长度」等）但语义相同、且区分 token 一致的合并，
+        #    防止「按上限截断 / 按长度上限截断」这类漏网；数字/格式/方向差异不合并。
+        # 模型端另有「已产出清单」约束，两级代码兜底确保落库无重复。
+        items, dedup_merged = _dedup_test_points(items)
+        items, near_merged = _near_dedup_test_points(items)
+        dedup_merged += near_merged
         cov = schema_mod.calc_coverage(items, _load_na(db, req_id))
+        dedup_desc = '，去重合并 %d 条' % dedup_merged if dedup_merged else ''
         _tick(stage='extract', done=len(slices), total=len(slices),
-              desc='测试点提取完成，共 %d 条' % len(items))
+              desc='测试点提取完成，共 %d 条%s' % (len(items), dedup_desc))
         payload['extract'] = {'test_points': items, 'coverage_stat': cov,
                               'module_errors': per_module_errors,
-                              'slices_total': len(slices)}
+                              'slices_total': len(slices),
+                              'dedup_merged': dedup_merged}
         _save_stage(db, req_id, stage, payload, model_used=model_used, elapsed_ms=elapsed,
                     blocks_total=len(slices), blocks_done=len(slices) - len(per_module_errors),
                     items=len(items), dropped=len(dropped), uid=uid,
                     status=1 if items else 2)
-        summary = {'test_points': len(items), 'coverage': cov, 'dropped': dropped}
+        summary = {'test_points': len(items), 'coverage': cov, 'dropped': dropped,
+                   'dedup_merged': dedup_merged}
         if per_module_errors:
             summary['module_errors'] = per_module_errors
         return {'summary': summary, 'elapsed_ms': elapsed}

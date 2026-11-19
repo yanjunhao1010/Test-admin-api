@@ -8,7 +8,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import httpx
 import openpyxl
@@ -1650,6 +1650,121 @@ async def test_interface(data: dict, request: Request):
     except Exception as e:
         logger.error(e)
         raise HTTPException(status_code=500, detail=f'试跑失败: {str(e)}')
+
+
+# ---------------------------------------------------------------------------
+# 接口测试工具：自由请求（不入库，复用 _execute_interface 执行引擎）
+# ---------------------------------------------------------------------------
+_SENSITIVE_HEADERS = {'x-token', 'authorization', 'm-code', 'token', 'cookie', 'set-cookie'}
+
+
+def _mask_sensitive(obj):
+    """递归脱敏请求/响应快照里的敏感头（X-Token/Authorization/M-Code 等）。
+    只作用于返回给前端的展示副本，不影响真实发出的请求。
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in _SENSITIVE_HEADERS and v not in (None, ''):
+                out[k] = '******'
+            else:
+                out[k] = _mask_sensitive(v)
+        return out
+    if isinstance(obj, list):
+        return [_mask_sensitive(x) for x in obj]
+    return obj
+
+
+class FreeRequestReq(BaseModel):
+    method: str = 'GET'
+    url: str
+    params: Optional[Any] = None      # 放宽类型，端点内自行校验以给出中文 400（Pydantic 直接拒绝会得到无 msg 的 422）
+    headers: Optional[Any] = None
+    body: Optional[Any] = None
+    body_mode: str = 'json'          # json | raw | none
+    env_id: Optional[int] = None
+    timeout: float = 10.0
+    retry: int = 0
+    verify_ssl: int = 1
+    asserts: Optional[list] = None
+
+
+@router.post('/interfaces/free-request')
+async def free_request(data: FreeRequestReq, request: Request):
+    """接口测试工具的自由请求：直接发任意 HTTP 请求，不要求先入库。
+
+    复用 _execute_interface 执行引擎（变量替换/环境拼接/断言/SSL/超时/重试），
+    但不写 api_executions（临时调试，不污染自动化执行统计）。
+    env_id 可选：选了则用环境的 base_url + 全局头 + 变量；不选则要求 url 为完整地址。
+    返回给前端的 request_dump/response_dump 已对敏感头脱敏。
+    """
+    try:
+        url = (data.url or '').strip()
+        if not url:
+            raise HTTPException(status_code=400, detail='请求地址不能为空')
+        method = (data.method or 'GET').upper()
+        if method not in ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'):
+            raise HTTPException(status_code=400, detail='不支持的请求方法: %s' % method)
+
+        # params / headers 必须是对象
+        params = data.params if isinstance(data.params, dict) else {}
+        headers = data.headers if isinstance(data.headers, dict) else {}
+        if data.params is not None and not isinstance(data.params, dict):
+            raise HTTPException(status_code=400, detail='查询参数必须是 key-value 对象')
+        if data.headers is not None and not isinstance(data.headers, dict):
+            raise HTTPException(status_code=400, detail='请求头必须是 key-value 对象')
+
+        # body：json 模式走 iface['body']（引擎按 JSON 渲染）；raw 模式暂按字符串放入 body
+        body_val = None
+        if data.body_mode == 'json':
+            body_val = data.body
+        elif data.body_mode == 'raw':
+            body_val = data.body if isinstance(data.body, str) else (
+                json.dumps(data.body, ensure_ascii=False) if data.body is not None else None)
+
+        # 环境（可选）：选了则查库取 base_url/headers/variables；不选给空 env。
+        # 纯路径 url（"/xxx"）必须选环境，否则拼不出完整地址。
+        env = {'base_url': '', 'headers': {}, 'variables': {}}
+        if data.env_id is not None:
+            with get_db_handler() as db:
+                rows = db.execute_query('SELECT * FROM api_environments WHERE id=%s', (data.env_id,))
+            if not rows:
+                raise HTTPException(status_code=400, detail='所选环境不存在')
+            erow = rows[0]
+            env = {
+                'base_url': (erow.get('base_url') or '').strip(),
+                'headers': _safe_json(erow.get('headers')) or {},
+                'variables': _safe_json(erow.get('variables')) or {},
+            }
+        if not url.startswith(('http://', 'https://')) and not env.get('base_url'):
+            raise HTTPException(
+                status_code=400,
+                detail='URL 需以 http:// 或 https:// 开头；使用相对路径时请先选择环境')
+
+        iface = {
+            'method': method,
+            'url': url,
+            'headers': headers,
+            'params': params,
+            'body': body_val,
+            'timeout': data.timeout if data.timeout and data.timeout > 0 else 10.0,
+            'retry': max(0, int(data.retry or 0)),
+            'verify_ssl': int(data.verify_ssl or 0),
+            'asserts': data.asserts,
+        }
+        ctx = _build_context(env, {})
+        res = await _execute_interface(iface, ctx, env)
+        # 脱敏后返回（真实请求已发出，脱敏只影响展示）
+        safe_res = dict(res)
+        for k in ('request_dump', 'response_dump'):
+            if isinstance(res.get(k), dict):
+                safe_res[k] = _mask_sensitive(res[k])
+        return {'code': 200, 'msg': 'success', 'data': safe_res}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(e)
+        raise HTTPException(status_code=500, detail=f'自由请求失败: {str(e)}')
 
 
 # ---------------------------------------------------------------------------

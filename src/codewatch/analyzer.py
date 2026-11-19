@@ -9,6 +9,7 @@
 """
 import ast
 import copy
+import json
 import re
 import subprocess
 from collections import defaultdict, deque
@@ -45,6 +46,9 @@ GENERIC_FUNC_NAMES = {
     'read', 'write', 'handle', 'run', 'execute', 'build', 'format', 'check', 'data',
 }
 MAX_CALLER_ROUTES = 8
+# 调用方名字在全仓的调用点超过这个数就视为「同名歧义」，不再向上回溯。
+# PHP 里 create()/index() 有几百处，继续扩散会把所有路由都串成调用链。
+MAX_CALLER_FANOUT = 8
 
 MODULE_KEYWORDS = {
     'testcases': '用例',
@@ -239,6 +243,22 @@ class FuncInfo:
     full_path: str = ''
     router_var: str = ''
     body_model: str = ''  # PHP/Java：关联的验证器/DTO 类名，供回归建议取字段约束
+    # 验证器归属文件（PHP）。同一短类名可能存在于多个目录
+    # （api/tangmi 与 merchant 各有一份 CreatorExtractValidate），
+    # 只按类名索引会互相覆盖，必须靠文件精确定位。
+    body_model_file: str = ''
+    # PHP 验证器场景名（$validate->scene('album')->check(...)）。同一个验证器类
+    # 的不同场景字段集完全不同（CocreateValidate.album vs .qualification），
+    # 不带场景名就会把资质字段错当成纪念册入参。
+    body_scene: str = ''
+    route_evidence: dict = field(default_factory=dict)  # 路由注册行证据，供 AI 复核层判定调用链
+    # 类归属（PHP/Java）：被改函数所属类、调用点 receiver 的类，以及「Class::method」形式的调用边。
+    # 只用纯函数名做反向索引会把「同名不同类」的两个方法当成同一个（#14 的
+    # CreatorServices::apply 与 CreatorExtractServices::apply 即由此误连）。
+    owner_class: str = ''
+    typed_calls: set = field(default_factory=set)
+    receiver_types: dict = field(default_factory=dict)
+    receiver_decl: str = ''
 
 
 @dataclass
@@ -248,6 +268,8 @@ class ClassInfo:
     fields: dict
     bases: list = field(default_factory=list)
     field_meta: dict = field(default_factory=dict)
+    # ThinkPHP 验证器场景表：{场景名: [字段名]}，用于按 scene 过滤请求体字段
+    scenes: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -360,8 +382,13 @@ class ProjectIndex:
     def __init__(self, repo, ref, known_tables, project_type='AUTO'):
         self.repo, self.ref, self.known = repo, ref, known_tables
         self.funcs, self.routes, self.classes = {}, [], {}
+        # 类名 -> ClassInfo 之外，再建一份「文件 -> ClassInfo」索引：
+        # 不同目录下的同名类（同名验证器）只按类名索引会互相覆盖。
+        self.classes_by_file = {}
         self.file_text, self.func_lines = {}, {}
         self.reverse = defaultdict(list)
+        # 调用点无法判定 receiver 类的调用方（证据不足，A 号位须按 unknown 处理）
+        self.ambiguous_callers = set()
         self.ctx = languages.build_context(repo, ref, project_type)
         self.lang = self.ctx['lang']
         self._build()
@@ -391,13 +418,46 @@ class ProjectIndex:
                 key = '%s::%s' % (path, fi.qual)
                 self.funcs[key] = fi
                 for name in fi.calls:
+                    # 函数头自环已在 languages._strip_head() 里剥掉，这里不能再按
+                    # `name == fi.name` 过滤：PHP 常见写法是 controller 的 apply()
+                    # 调 `$this->services->apply()`，两者同名但都是真实调用边，
+                    # 一刀切会把真正的入口接口从 reverse 里删掉（#14 的教训）。
                     self.reverse[name].append(fi)
                 self.func_lines[key] = '\n'.join(lines[fi.lineno - 1:fi.end_lineno])
             self.routes.extend(mi.routes)
             for c in mi.classes.values():
                 self.classes[c.name] = c
+                if c.file:
+                    self.classes_by_file.setdefault(c.file, {})[c.name] = c
 
-    def callers(self, name, depth=3):
+    @staticmethod
+    def _class_verdict(fi, name, owner_class):
+        """判断调用点是否真的调用了 owner_class 的方法。
+
+        True  = typed_calls 里有 `owner_class::name`（明确匹配）
+        False = typed_calls 里有同名方法但类不同（明确误连，#14 场景）
+        None  = 解析不出 receiver 类型（证据不足，交给 A 号位按 unknown 处理）
+        """
+        classes = set()
+        for t in (getattr(fi, 'typed_calls', ()) or ()):
+            cls, _, method = str(t).partition('::')
+            if method == name and cls:
+                classes.add(cls)
+        if not classes:
+            return None
+        return owner_class in classes
+
+    def callers(self, name, depth=3, owner_class=None):
+        """按调用名反查调用方；只沿名字基本唯一的调用边向上回溯。
+
+        旧实现把每个调用方自己的名字无脑入队，PHP 大仓里 `create`/`index`
+        这类同名方法一入队，reverse['create'] 就会把全仓路由都串成调用链
+        （change #12 的 145 个误连入口即由此而来）。
+
+        owner_class 非空时（被改函数所属类已知）对第一层调用方做类归属过滤：
+        明确不同类的同名方法直接剔除，类型未知的标 ambiguous 保留。
+        BFS 上层是间接调用，没有可核对的 receiver，不做类过滤。
+        """
         seen, out = set(), []
         dq = deque([(name, 0)])
         while dq:
@@ -409,8 +469,18 @@ class ProjectIndex:
                 if key in seen:
                     continue
                 seen.add(key)
+                if owner_class and d == 0:
+                    verdict = self._class_verdict(fi, name, owner_class)
+                    if verdict is False:
+                        continue
+                    if verdict is None:
+                        self.ambiguous_callers.add(key)
                 out.append(fi)
-                dq.append((fi.name, d + 1))
+                nxt = fi.name
+                if (nxt.lower() in GENERIC_FUNC_NAMES
+                        or len(self.reverse.get(nxt, ())) > MAX_CALLER_FANOUT):
+                    continue
+                dq.append((nxt, d + 1))
         return out
 
 
@@ -549,27 +619,149 @@ def merge_impacts(items):
                 cur['file'], cur['line'] = i['file'], i['line']
     out = []
     for v in api.values():
-        v['relations'] = list(dict.fromkeys(v['relations']))
-        v['relation'] = sorted(v['relations'],
+        rels = list(dict.fromkeys(v['relations']))
+        # 路由本体被改（direct/new/removed）时，调用链近似关联只是同一接口的冗余标签。
+        # 文件解析顺序可能让 caller 先入表（#14 里 service 文件排在 controller 前面），
+        # 否则关联类型会显示成「caller+direct」。
+        if 'caller' in rels and any(r in ('direct', 'new', 'removed') for r in rels):
+            rels = [r for r in rels if r != 'caller']
+        v['relations'] = rels
+        v['relation'] = sorted(rels,
                                key=lambda r: RELATION_ORDER.index(r) if r in RELATION_ORDER else 99)[0]
-        v['relation_label'] = '+'.join(v['relations'])
+        v['relation_label'] = '+'.join(rels)
         out.append(v)
     return out + others
+
+
+# 取「实际调用行」时排除框架通用方法，避免把 ->request->post() 当成业务调用
+_NOISE_CALLEE = {
+    'post', 'get', 'uid', 'userinfo', 'success', 'fail', 'app', 'request',
+    'make', 'compact', 'config', 'param', 'params', 'isset', 'empty',
+    'count', 'date', 'where', 'find', 'select', 'json', 'header', 'file',
+}
+
+
+def _call_site(index, caller, func_name):
+    """返回 (命中被改函数的调用行, 该函数体内另一条业务调用行)。
+
+    只给模型一句「按函数名近似匹配」时它必然判 unknown（证据不足）：
+    这里从缓存仓源码里取出实际调用行，把近似推断变成可核对的事实。
+    第二项用于揭示「这个 controller 实际调用的是别的方法」——
+    同名 startAuth 之类的误连靠它才能被有据地否定。
+    """
+    src = (getattr(index, 'file_text', None) or {}).get(caller.file) or ''
+    if not src or not func_name:
+        return {}, {}
+    hit_pat = re.compile(r'\b%s\s*\(' % re.escape(func_name))
+    call_pat = re.compile(r'(?:->|::)\s*([A-Za-z_]\w*)\s*\(')
+    lines = src.splitlines()
+    lo = max(0, (getattr(caller, 'lineno', 0) or 1) - 1)
+    hi = min(len(lines), getattr(caller, 'end_lineno', 0) or (lo + 1))
+    hit, other = {}, {}
+    for n in range(lo, max(lo, hi)):
+        line = lines[n]
+        if not hit and hit_pat.search(line):
+            hit = {'file': caller.file, 'line': n + 1,
+                   'text': line.strip()[:200]}
+        if not other:
+            m = call_pat.search(line)
+            if m and m.group(1).lower() not in _NOISE_CALLEE:
+                other = {'file': caller.file, 'line': n + 1,
+                         'text': line.strip()[:200], 'callee': m.group(1)}
+        if hit and other:
+            break
+    return hit, other
+
+
+def _caller_evidence(index, changed, caller):
+    """把 caller 关联的链路证据裁到字段级，供 AI 复核层判断关联是否成立。
+
+    三段证据：路由注册行（URL → controller 方法）、controller 里真实调用行、
+    被改函数定位。被改文件的 diff 片段由复核层从 result['files'] 里补。
+    """
+    reg = getattr(caller, 'route_evidence', None) or {}
+    site, other = _call_site(index, caller, changed.name)
+    kinds = []
+    if reg:
+        kinds.append('route_reg')
+    if site:
+        kinds.append('call_site')
+    elif other:
+        kinds.append('call_site_other')
+
+    # #14 的关键补证：调用点 `$this->services->apply()` 里的 services 到底是什么类。
+    # 以前证据里只有 `apply()` 这个名字 + changed_func 的文件路径，模型只能把
+    # CreatorExtractServices::apply 脑补成被改的 CreatorServices::apply。
+    owner = getattr(changed, 'owner_class', '') or ''
+    recv_classes = set()
+    for t in (getattr(caller, 'typed_calls', ()) or ()):
+        cls, _, method = str(t).partition('::')
+        if method == changed.name and cls:
+            recv_classes.add(cls)
+    recv = '|'.join(sorted(recv_classes))
+    decl = getattr(caller, 'receiver_decl', '') or ''
+    ambiguous = (('%s::%s' % (caller.file, caller.qual))
+                 in getattr(index, 'ambiguous_callers', ()))
+    kind = '+'.join(kinds) or 'name_only'
+    if recv and owner and owner not in recv_classes:
+        kind = 'class_mismatch'
+    elif ambiguous or (owner and not recv):
+        # 类型信息不足时不能把「同名调用」当成链路齐备的正证，交给 A 走 unknown
+        kind = 'ambiguous'
+    return {
+        'evidence_kind': kind,
+        'receiver_type': recv,
+        'changed_class': owner,
+        'receiver_decl': decl[:200],
+        'route_reg': ('%s:%s  %s' % (reg.get('file') or '', reg.get('line') or 0,
+                                     reg.get('text') or '')).strip()[:240],
+        'call_site': ('%s:%s  %s' % (site.get('file') or '', site.get('line') or 0,
+                                     site.get('text') or '')).strip()[:240],
+        # 已命中目标函数时不要再给「另一条调用」，避免模型把反证和正证混淆
+        'call_site_other': ('%s:%s  %s' % (other.get('file') or '', other.get('line') or 0,
+                                           other.get('text') or '')).strip()[:240]
+                           if (other and not site) else '',
+        'other_callee': (other.get('callee') or '') if not site else '',
+        'changed_func': ('%s()  @ %s:%s' % (changed.name, changed.file,
+                                            changed.lineno))[:200],
+        'changed_file': changed.file or '',
+        # #15 的关键补证：调用方 controller 方法体。回归场景生成需要它来识别接口
+        # 在调用被改函数之前的拦截逻辑（如 `empty($x)` 抛校验异常、前置 `if` 提前
+        # return），否则两个调用同一函数的接口会被生成完全一样的场景。
+        'controller_body': (getattr(caller, 'body_dump', '') or '')[:600],
+    }
 
 
 def build_impacts(index, changes):
     impacts, changed_tables, models = {}, {}, []
     logic_hints = {}
 
-    def add(kind, key, relation, level, reason, method='', file='', line=0):
+    def add(kind, key, relation, level, reason, method='', file='', line=0,
+            evidence=None):
+        # 同一个接口已是 direct/new/removed（路由本体被改）时，不再重复列一条
+        # caller 项。修好函数头自环后 controller::apply() 也会回到 reverse，
+        # 否则 #14 会出现 /creator/apply 一条 must(direct) + 一条 suggest(caller)。
+        if kind == 'api' and relation == 'caller':
+            for (k_kind, k_key, k_rel, _), cur in impacts.items():
+                if k_kind == kind and k_key == key and k_rel in ('direct', 'new', 'removed'):
+                    if evidence and not cur.get('evidence'):
+                        cur['evidence'] = evidence
+                    return
         k = (kind, key, relation, method)
         if k in impacts:
             if level == 'must':
                 impacts[k]['level'] = 'must'
             impacts[k]['reasons'].append(reason)
+            # 同一接口可能先因 table/model 入表、后因 caller 入表，
+            # 后到的链路证据要补上，否则 A 号位拿不到证据。
+            if evidence and not impacts[k].get('evidence'):
+                impacts[k]['evidence'] = evidence
             return
-        impacts[k] = {'kind': kind, 'target_key': key, 'relation': relation, 'level': level,
-                      'method': method, 'file': file, 'line': line, 'reasons': [reason]}
+        rec = {'kind': kind, 'target_key': key, 'relation': relation, 'level': level,
+               'method': method, 'file': file, 'line': line, 'reasons': [reason]}
+        if evidence:
+            rec['evidence'] = evidence
+        impacts[k] = rec
 
     for ch in changes:
         for r, o in ch['routes_changed']:
@@ -595,7 +787,10 @@ def build_impacts(index, changes):
             lang = getattr(index, 'lang', 'PYTHON')
             generic = lang != 'PYTHON' and f.name.lower() in GENERIC_FUNC_NAMES
             shared = f.file.startswith('src/ai/') or f.file.startswith('src/comment/')
-            callers = index.callers(f.name)
+            # 被改函数若在类里（PHP/Java），只用「receiver 类匹配」的调用边；
+            # Python 项目 owner_class 为空，完全走原来的纯名字回溯，零回归。
+            owner_class = getattr(f, 'owner_class', '') or ''
+            callers = index.callers(f.name, owner_class=owner_class or None)
             route_callers = [c for c in callers if c.is_route]
             if len(route_callers) >= 5 and not generic:
                 shared = True
@@ -610,7 +805,8 @@ def build_impacts(index, changes):
                 if generic:
                     why += '（通用方法名，同名函数多，仅供参考）'
                 add('api', c.full_path, 'caller', level, why,
-                    '/'.join(c.methods), c.file, c.lineno)
+                    '/'.join(c.methods), c.file, c.lineno,
+                    evidence=_caller_evidence(index, f, c))
             if hidden > 0 and not generic:
                 add('symbol', f.name, 'caller_overflow', 'suggest',
                     '另有 %d 个疑似调用路由未展开（按函数名近似匹配）' % hidden,
@@ -628,9 +824,20 @@ def build_impacts(index, changes):
                 why += '；已回溯 %d 个入口接口' % len(route_callers)
             else:
                 why += '；未识别到入口接口，需人工映射到 URL/用例'
-            k = ('logic', f.name, 'logic_change', '')
-            add('logic', f.name, 'logic_change', 'suggest', why,
+            # 去重键必须带 文件:行号 —— 同名函数（两个 controller 各有一个
+            # createByCode）以前会被合并成一条，第二条的文件/行号/hints 全丢。
+            # target_key 仍保留纯函数名供展示，定位信息在 file/line 两列。
+            logic_key = '%s@%s:%d' % (f.name, f.file, f.lineno)
+            k = ('logic', logic_key, 'logic_change', '')
+            add('logic', logic_key, 'logic_change', 'suggest', why,
                 file=f.file, line=f.lineno)
+            impacts[k]['target_key'] = f.name
+            if route_callers:
+                # 供 review 层把「改动单元」生成的业务场景投影回入口接口，
+                # 避免每个接口各调一次模型、也不必靠接口自己猜改了什么。
+                impacts[k]['entry_apis'] = [
+                    {'path': c.full_path, 'method': '/'.join(c.methods)}
+                    for c in route_callers[:MAX_CALLER_ROUTES]]
             if hints:
                 logic_hints.setdefault(k, []).extend(hints[:10])
         for q, f in ch['funcs_removed']:
@@ -771,34 +978,191 @@ def hint_message(hints):
     return ''
 
 
-def build_suggestions(api, index, models):
-    route = index.route_map.get((api['target_key'], api['method']))
+def _literal_value(text):
+    """把一段「像 JSON 的字面量」转成原生 Python 值。
+
+    sample_value 返回的是 '1' / '"测试"' / 'true' 这类 JSON 片段，直接塞进
+    json.dumps 会变成字符串；这里统一还原成 int / bool / str 等真实类型，
+    新增接口时预填的 body 才是合法 JSON 而不是一堆带引号的文本。
+    解析不了就原样当字符串用。
+    """
+    s = (text or '').strip()
+    if not s:
+        return ''
+    try:
+        return json.loads(s)
+    except Exception:
+        return s
+
+
+def locate_route(index, target_key, method):
+    """按 (接口路径, 方法) 定位路由对象。
+
+    影响项里的 method 可能是多个方法拼起来的 'GET/POST'（见 build_impacts 的
+    '/'.join(r.methods)），而 route_map 是按单个方法建键的，这里拆开逐个试，
+    避免多方法路由因为 key 对不上而查不到。
+    """
+    key = target_key or ''
+    methods = [m.strip().upper() for m in re.split(r'[/,\s]+', method or '') if m.strip()]
+    for m in methods:
+        r = index.route_map.get((key, m))
+        if r:
+            return r
+    return None
+
+
+def resolve_body_model(route, index):
+    """定位该路由的请求体模型（验证器 / DTO）。
+
+    返回 (模型类名, 字段元信息 dict, 承载它的参数名, 场景名)，可能都为空。
+
+    判定顺序：
+      1. Python：函数签名里类型是 BaseModel 子类的参数
+      2. PHP/Java：解析器标注的验证器 / DTO（body_model）
+         —— PHP 侧优先按 body_model_file 精确定位文件，
+            不同目录的同名验证器不会互相覆盖
+      3. PHP 验证器场景：方法体 scene('album') 时只取该场景声明的字段，
+         CocreateValidate 的 album / sign / invitation 字段集完全不同
+
+    extract_request_spec 与 build_suggestions 共用本函数，
+    避免两处判定漂移（建议说必填 3 个、弹窗列不出这 3 个字段）。
+    """
     if not route:
-        return ['未能定位路由函数：按 正常 / 参数缺失 / 类型错误 / 无 token 回归']
+        return '', {}, '', ''
     body, body_param = None, ''
     for p in route.params:
         bt = base_type_name(p['type'])
         if bt in index.classes and is_model(index, bt):
             body, body_param = bt, p['name']
             break
+    if body:
+        return body, (index.classes[body].field_meta or {}), body_param, ''
+
     # PHP/Java：请求体模型由解析器按验证器 / DTO 标注，不走函数参数类型推断
-    if not body:
-        candidate = getattr(route, 'body_model', '') or ''
-        if candidate in index.classes:
-            body = candidate
-    meta = index.classes[body].field_meta if body else {}
+    candidate = getattr(route, 'body_model', '') or ''
+    if not candidate:
+        return '', {}, '', ''
+    bm_file = getattr(route, 'body_model_file', '') or ''
+    cls = None
+    if bm_file:
+        cls = (index.classes_by_file.get(bm_file) or {}).get(candidate)
+    if cls is None:
+        cls = index.classes.get(candidate)
+    if cls is None:
+        return '', {}, '', ''
+
+    scene = getattr(route, 'body_scene', '') or ''
+    meta = cls.field_meta or {}
+    scenes = getattr(cls, 'scenes', {}) or {}
+    if scene and scene in scenes:
+        # 只取场景声明的字段，顺序也按场景定义（与接口文档一致）
+        names = [n for n in scenes[scene] if n in meta]
+        meta = {n: meta[n] for n in names}
+    elif scene and scenes:
+        # 类里定义了场景但方法用的这个找不到：宁可少给字段，不回退到全量错字段
+        meta = {}
+    return candidate, meta, '', scene
+
+
+# 请求参数解析结构版本。解析规则变化时递增：v2 支持 PHP 验证器 scene、
+# 修复空类型参数被误过滤；v3 补上 getPage() 分页参数（page/limit）与
+# params([...], true) 写法。端点读分析快照时据此判定快照是否过期，
+# 过期的存量快照自动回退到实时解析，避免修复后仍读到旧的错误字段。
+REQUEST_SPEC_VERSION = 3
+
+
+def extract_request_spec(route, index, target_key):
+    """把路由对象解析成结构化的请求参数字段。
+
+    返回：
+      {
+        'body_model': 请求体模型/验证器类名（无则空串）,
+        'body_fields': [{name, type, required, default, constraints, enum}],
+        'path_params': [{name, type}],
+        'query_params': [{name, type, default}],
+        'body_sample': {字段名: 示例值}   # 供新增接口时直接预填 body
+      }
+
+    与 build_suggestions 用同一套「找 body / 找 query」的判定口径，避免两处
+    逻辑漂移：建议里说必填 3 个，弹窗里却列不出这 3 个字段。
+    """
+    out = {'spec_version': REQUEST_SPEC_VERSION,
+           'body_model': '', 'body_scene': '', 'body_fields': [], 'path_params': [],
+           'query_params': [], 'body_sample': {}}
+    if not route:
+        return out
+    body, meta, body_param, scene = resolve_body_model(route, index)
+    out['body_model'] = body or ''
+    out['body_scene'] = scene or ''
+
+    path_names = re.findall(r'\{(\w+)\}', target_key or '')
+    param_type = {p['name']: p.get('type') or '' for p in route.params}
+    for n in path_names:
+        out['path_params'].append({'name': n, 'type': param_type.get(n, '')})
+
+    body_names = set(meta)
+    for p in route.params:
+        if p['name'] == body_param or p['name'] in path_names:
+            continue
+        # PHP 的 request->params([...]) 取的是请求体，字段名会同时出现在验证器
+        # 规则里；已在 body_fields 展示的就别再当成 Query 参数重复列一遍。
+        if p['name'] in body_names:
+            continue
+        ptype = base_type_name(p['type'])
+        if ptype in index.classes:
+            continue
+        # 只过滤真正的框架注入参数（Python 的 Request / 无类型的 request）。
+        # PHP 控制器从 request->param() 提取的参数 type 本来就是空串，
+        # 旧判断把空串一并当 Request 过滤，导致 accept 的 task_id 被静默丢掉。
+        if ptype == 'Request' or (not ptype and
+                                  (p.get('name') or '').lower() in
+                                  ('request', 'response', 'app', 'self', 'cls')):
+            continue
+        out['query_params'].append({'name': p['name'], 'type': p.get('type') or '',
+                                    'default': p.get('default') or ''})
+
+    for k, v in meta.items():
+        out['body_fields'].append({
+            'name': k,
+            'type': v.get('type') or '',
+            'required': bool(v.get('required')),
+            'default': v.get('default') or '',
+            'constraints': v.get('constraints') or {},
+            'enum': v.get('enum') or [],
+        })
+        # 示例值：有 default 用 default，否则按类型生成；有枚举取第一个枚举值
+        if v.get('default'):
+            out['body_sample'][k] = _literal_value(v['default'])
+        else:
+            out['body_sample'][k] = _literal_value(sample_value(v.get('type') or '', v))
+    return out
+
+
+def build_suggestions(api, index, models):
+    route = locate_route(index, api['target_key'], api['method'])
+    if not route:
+        return ['未能定位路由函数：按 正常 / 参数缺失 / 类型错误 / 无 token 回归']
+    body, meta, body_param, scene = resolve_body_model(route, index)
     required = [k for k, v in meta.items() if v['required']]
     optional = [k for k, v in meta.items() if not v['required']]
     path_params = re.findall(r'\{(\w+)\}', api['target_key'])
-    query = [p for p in route.params
-             if p['name'] != body_param and base_type_name(p['type']) not in index.classes
-             and base_type_name(p['type']) not in ('Request', '')
-             and p['name'] not in path_params]
+    query = []
+    for p in route.params:
+        ptype = base_type_name(p['type'])
+        if p['name'] == body_param or p['name'] in meta or p['name'] in path_params:
+            continue
+        if ptype in index.classes or ptype == 'Request':
+            continue
+        if not ptype and (p.get('name') or '').lower() in (
+                'request', 'response', 'app', 'self', 'cls'):
+            continue
+        query.append(p)
 
     out = []
     if body:
-        out.append('请求体 `%s`：必填 %d（%s）/ 可选 %d%s' % (
-            body, len(required), '、'.join(required[:8]) or '无', len(optional),
+        out.append('请求体 `%s%s`：必填 %d（%s）/ 可选 %d%s' % (
+            body, ('·' + scene) if scene else '',
+            len(required), '、'.join(required[:8]) or '无', len(optional),
             '（%s）' % '、'.join(optional[:5]) if optional else ''))
     if path_params:
         out.append('路径参数：%s' % '、'.join('`%s`' % p for p in path_params))
@@ -950,7 +1314,9 @@ def analyze_range(repo_path, base, head, known_tables, assets=None, project_type
         if not i.get('relation_label'):
             i['relation_label'] = i.get('relation') or ''
         if i['kind'] == 'logic':
-            i['suggestions'] = logic_suggestions(i)
+            # 模板项归到 generic_checks（页面置底折叠区），suggestions 只承载业务回归场景
+            i['generic_checks'] = logic_suggestions(i)
+            i['suggestions'] = []
             continue
         if i['kind'] != 'api':
             continue
@@ -964,7 +1330,12 @@ def analyze_range(repo_path, base, head, known_tables, assets=None, project_type
                           'pass_rate': round(float(s) * 100.0 / n, 1) if n else None})
         i['cases'] = cases
         i['module'] = module_of(i['target_key'])
-        i['suggestions'] = build_suggestions(i, index, models)
+        i['generic_checks'] = build_suggestions(i, index, models)
+        i['suggestions'] = []
+        # 结构化请求参数（路径参数 / Query / 请求体字段）：供「新增接口」按代码
+        # 反推参数时直接读取，不必再解析一遍源码。
+        route = locate_route(index, i['target_key'], i['method'])
+        i['request_params'] = extract_request_spec(route, index, i['target_key'])
 
     must = [i for i in impacts if i['kind'] == 'api' and i['level'] == 'must']
     suggest = [i for i in impacts if i['kind'] == 'api' and i['level'] == 'suggest']
