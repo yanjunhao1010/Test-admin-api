@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from . import coverage as coverage_mod
 
@@ -551,6 +551,166 @@ class ApiCaseDiagnoseItem(BaseModel):
     @classmethod
     def _s(cls, v):
         return _as_str(v)
+
+
+_APP_DIAG_CATEGORIES = ('locator', 'timeout', 'assertion', 'pre_condition', 'env', 'other')
+
+
+class AppCaseDiagnoseItem(BaseModel):
+    """APP 自动化失败诊断：单条修正建议。只建议，不改写任何数据。
+
+    category 归一化到 locator(定位失效) / timeout(等待超时) / assertion(断言不符) /
+    pre_condition(缺前置依赖) / env(设备或环境) / other 六类。
+    """
+
+    category: str = 'other'
+    target: str = ''
+    current: str = ''
+    suggested: str = ''
+    reason: str = ''
+
+    @field_validator('category', mode='before')
+    @classmethod
+    def _c(cls, v):
+        s = _as_str(v).strip().lower()
+        if s in _APP_DIAG_CATEGORIES:
+            return s
+        if '定位' in s or '元素' in s or 'selector' in s or 'locator' in s:
+            return 'locator'
+        if '超时' in s or '等待' in s or 'timeout' in s:
+            return 'timeout'
+        if '断言' in s or 'expect' in s or 'assert' in s:
+            return 'assertion'
+        if '前置' in s or '依赖' in s or 'pre' in s:
+            return 'pre_condition'
+        if '环境' in s or '设备' in s or '网络' in s or 'env' in s:
+            return 'env'
+        return 'other'
+
+    @field_validator('target', 'current', 'suggested', 'reason', mode='before')
+    @classmethod
+    def _s(cls, v):
+        return _as_str(v)
+
+
+_APP_GEN_ACTIONS = ('click', 'input', 'swipe', 'long_click', 'assert',
+                    'screenshot', 'wait_until', 'set_var')
+_APP_GEN_BYS = ('id', 'text', 'xpath', 'coord', 'content-desc')
+
+
+class AppCaseGenStep(BaseModel):
+    """AI 生成的 APP 用例单步，字段与 StepEditor payload 对齐。"""
+
+    action: str = 'click'
+    desc: str = ''
+    by: str = ''
+    value: str = ''
+    expect: str = ''
+
+    @field_validator('action', mode='before')
+    @classmethod
+    def _a(cls, v):
+        s = _as_str(v).strip().lower()
+        return s if s in _APP_GEN_ACTIONS else 'click'
+
+    @field_validator('by', mode='before')
+    @classmethod
+    def _b(cls, v):
+        s = _as_str(v).strip().lower()
+        return s if s in _APP_GEN_BYS else ''
+
+    @field_validator('desc', 'value', 'expect', mode='before')
+    @classmethod
+    def _s(cls, v):
+        return _as_str(v)
+
+    @model_validator(mode='after')
+    def _wait_expect(self):
+        """wait_until 的 expect 是 present/absent 模式，不是期望文本；非法值回落 present。"""
+        if self.action == 'wait_until':
+            v = str(self.expect or '').strip().lower()
+            self.expect = v if v in ('present', 'absent') else 'present'
+        return self
+
+
+class AppCaseGenItem(BaseModel):
+    """AI 生成的 APP 用例草稿：采纳后写入 app_cases。"""
+
+    name: str = ''
+    module: str = ''
+    precondition: str = ''
+    steps: List[AppCaseGenStep] = Field(default_factory=list)
+
+    @field_validator('steps', mode='before')
+    @classmethod
+    def _steps(cls, v):
+        return v if isinstance(v, list) else []
+
+    @field_validator('name', 'module', 'precondition', mode='before')
+    @classmethod
+    def _s(cls, v):
+        return _as_str(v)
+
+
+class AppCaseFromFigmaItem(AppCaseGenItem):
+    """Figma 快照来源生成的 APP 用例草稿（独立 prompt：app_case_from_figma）。
+
+    只比 AppCaseGenItem 多一个 blockTitle：用于把用例对应回 Figma 界面区块，
+    采纳时按标题反查 target_pfp_id / target_tp_index 写 app_point_cases。
+    定位器契约完全继承父类，仍由真机控件白名单校验，Figma 文案不作定位来源。
+    """
+
+    blockTitle: str = ''
+
+    @field_validator('blockTitle', mode='before')
+    @classmethod
+    def _bt(cls, v):
+        return _as_str(v)
+
+
+class UiCaseDraftItem(BaseModel):
+    """Figma 界面用例草稿 AI 精修输出（P1 F6）。
+
+    字段与 figma_ui.DraftItem 对齐，但**不含 figma_ref / by / value**：
+    - figma_ref 由后端按 refIndex 对齐后回填，模型不得改写来源定位；
+    - 定位器由真机 dump 后人工补，模型臆造会直接产出不可执行用例。
+    refIndex 是必填对齐键：模型必须原样回传输入草稿的序号。
+    """
+
+    refIndex: int = -1
+    module: str = ''
+    function_point: str = ''
+    priority: int = 2
+    case_type: str = '界面'
+    pre_condition: str = ''
+    case_steps: str = ''
+    expected_result: str = ''
+    remark: str = ''
+    evidence_type: str = 'basis'
+
+    @field_validator('refIndex', mode='before')
+    @classmethod
+    def _idx(cls, v):
+        try:
+            return int(v)
+        except Exception:
+            return -1
+
+    @field_validator('priority', mode='before')
+    @classmethod
+    def _p(cls, v):
+        return normalize_priority(v)
+
+    @field_validator('module', 'function_point', 'case_type', 'pre_condition',
+                     'case_steps', 'expected_result', 'remark', mode='before')
+    @classmethod
+    def _s(cls, v):
+        return _as_str(v)
+
+    @field_validator('evidence_type', mode='before')
+    @classmethod
+    def _e(cls, v):
+        return normalize_evidence(v)
 
 
 class IssueItem(BaseModel):
@@ -1352,6 +1512,10 @@ REQUIRED_FIELDS = {
                             ('expected', '缺少预期结果')],
     CaseDraftItem: [('function_point', '缺少功能点'), ('steps', '缺少操作步骤'),
                     ('expected_result', '缺少预期结果')],
+    # Figma 界面草稿精修：refIndex<0 视为无法对齐，整条丢弃（不写死在 schema 默认值里，
+    # 因为默认 -1 时字段本身有值，校验得靠 required 列表之外的显式判断，见 figma_ui 路由）
+    UiCaseDraftItem: [('function_point', '缺少功能点'), ('case_steps', '缺少操作步骤'),
+                      ('expected_result', '缺少预期结果')],
     # 接口场景：只强制 scene_name + 有断言。
     # ⚠️ 不强制 steps/expected —— 那是给人看的可读描述，引擎不消费；
     # 强制它们会让"参数与断言都对但描述没写好"的好场景被整条丢掉。

@@ -522,6 +522,204 @@ BUILTIN_PROMPTS: Dict[str, Dict[str, Any]] = {
             ]
         },
     },
+    'app_case_diagnose': {
+        'name': 'APP自动化执行失败诊断（只建议）',
+        'model_type': 'chat',
+        'temperature': 0.25,
+        'description': '针对一次APP用例失败执行，结合逐步快照与用例步骤配置给出归因与修正建议（只建议不改写）',
+        'system': (
+            '你是一名资深移动端自动化测试工程师，负责诊断「APP自动化用例执行失败」的根因并给出修正建议。\n'
+            '你会拿到：用例基本信息、失败步骤快照（动作/描述/错误信息/定位方式/逻辑器上下文）、'
+            '整体错误信息、当前用例步骤配置。\n'
+            '必须遵守：\n'
+            '1. ' + _JSON_ONLY + '\n'
+            '2. **只给建议，绝不自动修改任何数据**。产出是给人看的修正建议。\n'
+            '3. 逐条失败定位根因，category 只能是以下六类之一：\n'
+            '   · locator=控件定位失效（resource-id/text/xpath 找不到或指向错）\n'
+            '   · timeout=等待超时（控件出现慢、页面加载慢、动画未完成）\n'
+            '   · assertion=断言不符（期望文本与实际不符）\n'
+            '   · pre_condition=缺前置依赖（未登录、未进入目标页面、应用未启动）\n'
+            '   · env=设备或环境问题（掉线、锁屏、应用崩溃、权限弹窗）\n'
+            '   · other=其它。\n'
+            '4. 每条建议给出：category、target（具体步骤或定位值）、current（当前配置或现状）、'
+            'suggested（建议改成什么，要具体到可直接操作；研发/环境问题写「需研发/运维介入核查」）、'
+            'reason（为什么这么改）。\n'
+            '5. 最多输出 10 条，按重要性排序；没有实质问题的失败不要编造建议。\n'
+        ),
+        'user': (
+            '【用例基本信息】\n{{case_brief}}\n\n'
+            '【失败步骤快照】\n{{failed_steps}}\n\n'
+            '【整体错误信息】{{error_msg}}\n\n'
+            '【当前用例步骤配置】\n{{current_config}}\n\n'
+            '{{screenshot_note}}\n\n'
+            '请按下面结构输出 JSON：\n{{schema_text}}'
+        ),
+        'output_schema': {
+            'suggestions': [
+                {
+                    'category': 'locator / timeout / assertion / pre_condition / env / other',
+                    'target': '具体指向，如 "步骤#3 点击 tv_submit" 或 "断言: 文本包含 完成"',
+                    'current': '当前配置或现状',
+                    'suggested': '建议改成什么，具体到可直接操作',
+                    'reason': '为什么这么改',
+                }
+            ]
+        },
+    },
+    'app_case_gen': {
+        'name': 'APP自动化用例草稿生成（F13）',
+        'model_type': 'chat',
+        'temperature': 0.4,
+        'description': '从需求/功能点描述生成 APP 自动化用例草稿，步骤字段与 StepEditor 契约对齐',
+        'system': (
+            '你是一名资深移动端自动化测试工程师，根据需求/功能点描述生成 APP 自动化用例草稿。\n'
+            '必须遵守：\n'
+            '1. ' + _JSON_ONLY + '\n'
+            '2. 每条用例包含 name（简明用例名）、module（模块）、precondition（前置条件）、'
+            'steps（步骤数组）。\n'
+            '3. steps 每步的 action 只能是：click / input / swipe / long_click / assert / '
+            'screenshot / wait_until / set_var；by 只能是：id / text / xpath / coord / content-desc；'
+            'value 是定位值或输入文本；expect 的含义随 action 不同：'
+            'assert 时填期望文本（如「登录成功」）；'
+            'wait_until 时只能是 present（等待控件出现）或 absent（等待控件消失），'
+            '不要把定位值或期望文本填进 wait_until 的 expect。\n'
+            '4. 定位值只能原样取自【当前真机控件清单】：by=id 用清单里的 id=，'
+            'by=text 用 text=，by=content-desc 用 desc=；严禁凭空生成任何控件 id、文案或 xpath。'
+            '清单里没有对应控件时，把 by/value 留空、在 desc 写清楚要操作什么，'
+            '并在 precondition 标注「需人工补定位器」。\n'
+            '5. 用例要可执行：先启动/进入目标页面的步骤，再交互步骤，最后断言步骤；'
+            '避免只写「验证成功」这类不可执行步骤。\n'
+            '6. 严格按 count 要求的条数输出，覆盖主流程与常见异常分支；不要输出多余解释。\n'
+        ),
+        'user': (
+            '【当前真机控件清单（唯一可用定位来源）】\n{{device_tree}}\n\n'
+            '【需求 / 功能点描述】\n{{requirement_text}}\n\n'
+            '【所属模块】{{module}}\n'
+            '【需要生成的用例条数】{{count}}\n\n'
+            '请按下面结构输出 JSON：\n{{schema_text}}'
+        ),
+        'output_schema': {
+            'cases': [
+                {
+                    'name': '用例名称',
+                    'module': '模块名',
+                    'precondition': '前置条件（含不确定的定位点说明）',
+                    'steps': [
+                        {
+                            'action': 'click / input / swipe / long_click / assert / screenshot / wait_until / set_var',
+                            'desc': '步骤说明',
+                            'by': 'id / text / content-desc / coord（定位值必须原样取自控件清单）',
+                            'value': '定位值或输入文本（input 步骤的 value 可写输入内容）',
+                            'expect': 'assert 填期望文本；wait_until 只能是 present 或 absent',
+                        }
+                    ],
+                }
+            ]
+        },
+    },
+    'app_case_from_figma': {
+        'name': 'APP自动化用例草稿生成（Figma 快照来源）',
+        'model_type': 'chat',
+        'temperature': 0.35,
+        'description': '从 Figma 选中区块 + 真机控件清单生成 APP 自动化用例草稿；'
+                      'Figma 控件可选，定位器只取真机清单，与 app_case_gen 完全隔离',
+        'system': (
+            '你是一名资深移动端自动化测试工程师。系统会给你「Figma 界面区块清单（可能为空）」和'
+            '「当前真机控件清单（唯一可用定位来源）」，请把它们改写成可执行的 APP 自动化用例草稿。\n'
+            '必须遵守：\n'
+            '1. ' + _JSON_ONLY + '\n'
+            '2. 每条用例包含 name / module / precondition / steps；steps 每步的 action 只能是 '
+            'click / input / swipe / long_click / assert / screenshot / wait_until / set_var；'
+            'by 只能是 id / text / content-desc / coord；'
+            'expect 的含义随 action 不同：assert 填期望文本；wait_until 只能是 present 或 absent。\n'
+            '3. **blockTitle 必须原样回传输入区块清单里的标题**，用于后端关联界面测试点；'
+            '输入区块清单为空时 blockTitle 留空字符串，不要编造区块。\n'
+            '4. **Figma 控件只说明「测什么」，绝不作为定位值**。by/value 只能原样取自'
+            '【Figma 控件 → 真机定位器对照表】里推荐的定位器，或取自【当前真机控件清单】。'
+            '严禁臆造 resource-id、文案或 xpath；对照表标注「未匹配」的控件，'
+            '把 by/value 留空、在 desc 写清楚要操作什么，并在 precondition 标注「需人工补定位器」。\n'
+            '5. 若对照表为空或标注「无 Figma 控件信息」，就只依据【需求 / 功能点描述】'
+            '与真机控件清单生成，blockTitle 留空，不要因此报错或输出空数组。\n'
+            '6. 用例要可执行：进入页面 → 交互步骤 → 断言步骤；'
+            '严格按 count 要求的条数输出，覆盖主流程与常见分支，不要输出多余解释。\n'
+        ),
+        'user': (
+            '【当前真机控件清单（唯一可用定位来源）】\n{{device_tree}}\n\n'
+            '【Figma 控件 → 真机定位器对照表（可能为空）】\n{{figma_controls}}\n\n'
+            '【Figma 选中区块清单（仅作测试点上下文）】\n{{blocks}}\n\n'
+            '【需求 / 功能点描述（可选）】\n{{requirement_text}}\n\n'
+            '【所属模块】{{module}}\n'
+            '【需要生成的用例条数】{{count}}\n\n'
+            '请按下面结构输出 JSON：\n{{schema_text}}'
+        ),
+        'output_schema': {
+            'cases': [
+                {
+                    'blockTitle': '原样回传输入区块标题；无区块时留空字符串',
+                    'name': '用例名称',
+                    'module': '模块名',
+                    'precondition': '前置条件（含未匹配定位器的说明）',
+                    'steps': [
+                        {
+                            'action': 'click / input / swipe / long_click / assert / screenshot / wait_until / set_var',
+                            'desc': '步骤说明',
+                            'by': 'id / text / content-desc / coord（只能取自对照表或真机清单）',
+                            'value': '定位值或输入文本',
+                            'expect': 'assert 填期望文本；wait_until 只能是 present 或 absent',
+                        }
+                    ],
+                }
+            ]
+        },
+    },
+    'ui_case_draft': {
+        'name': 'Figma 界面用例草稿 AI 精修（P1 F6）',
+        'model_type': 'chat',
+        'temperature': 0.35,
+        'description': '把 Figma 规则生成的界面用例草稿精修成更自然的用例正文；'
+                      '只精修措辞，不产出定位器，refIndex 原样回传用于逐条对齐',
+        'system': (
+            '你是一名资深 UI 测试工程师。系统会给你一批由 Figma 节点规则生成的「界面用例草稿」，'
+            '请把每条的用例名称、前置条件、操作步骤、预期结果精修得更准确、更像人写的测试用例。\n'
+            '必须遵守：\n'
+            '1. ' + _JSON_ONLY + '\n'
+            '2. **每条必须原样回传输入的 refIndex**（整数序号），用于和原草稿逐条对齐；'
+            '条数必须与输入一致，不要漏条、不要新增、不要改变顺序含义。\n'
+            '3. **严禁产出任何定位器字段**（by / value / resource-id / xpath / selector / locator 等）：'
+            '设计稿给不出真实控件 id，模型臆造会直接导致用例不可执行。'
+            'case_steps 只允许写「进入 XX 页面 → 查看/操作 XX → 观察」这类自然语言。\n'
+            '4. **figma_ref 不要输出**，那是由后端回填的来源定位（快照ID|节点ID），模型不得改写。\n'
+            '5. function_point 一句话说清在测什么（15~30 字），不要以「【界面】」开头（后端会按需保留原前缀）。\n'
+            '6. case_steps 用「1. …\\n2. …」编号分步；expected_result 写可人工断言的结果，'
+            '不要写「验证成功」这类空话；pre_condition 写清账号权限与页面可见性。\n'
+            '7. priority 只能是 1/2/3（低/中/高）；evidence_type 只能是 basis / assumption / pending；'
+            'case_type 保持「界面」；module 沿用输入的模块名，不要改。\n'
+            '8. 宁可少改也不要臆造业务规则：输入草稿里没有的信息不要凭空补充。\n'
+        ),
+        'user': (
+            '【页面 / 模块】{{page_name}}\n'
+            '【快照节点上下文】{{node_context}}\n'
+            '【规则草稿（JSON，含 refIndex / figma_ref）】\n{{drafts_json}}\n'
+            '【需要精修的条数】{{count}}\n\n'
+            '请按下面结构输出 JSON（只输出 drafts 数组）：\n{{schema_text}}'
+        ),
+        'output_schema': {
+            'drafts': [
+                {
+                    'refIndex': 0,
+                    'module': '模块名，沿用输入不改',
+                    'function_point': '精修后的功能点/用例名',
+                    'priority': 2,
+                    'case_type': '界面',
+                    'pre_condition': '精修后的前置条件',
+                    'case_steps': '1. 进入页面 → 查看控件\\n2. 操作 → 观察结果',
+                    'expected_result': '可人工断言的预期结果',
+                    'remark': '补充说明，可沿用输入',
+                    'evidence_type': 'basis',
+                }
+            ]
+        },
+    },
     'api_case_refine': {
         'name': '接口场景多轮对话式精调（F6 增量生成）',
         'model_type': 'chat',
@@ -769,7 +967,10 @@ BUILTIN_PROMPTS: Dict[str, Dict[str, Any]] = {
             '8. **控制总量**：整篇文档整理后应保持在约 6000~12000 字符；若原始内容非常多，优先保证每个功能点的字段与业务规则完整，'
             '合并重复的章节（如多处出现的「核心目标」「关键规则汇总」），不要因为堆砌重复内容而超出 20 个有实质正文的标题块。\n'
             '9. 相似功能在不同页面的规则，标题里要带上各自页面名作区分（如「资质管理-上传格式限制」与「添加资质-上传格式限制」），'
-            '避免被判为重复测试点。'
+            '避免被判为重复测试点。\n'
+            '10. **若原文含「界面与 Figma 映射」章节（文件清单表 + 模块-页面映射表），必须原样保留该章节标题和两张表的所有单元格**：'
+            'File Key、Node ID、文件代号、模块名逐字不改，不补全、不改写、不合并、不删除行；该章节只作元数据，不参与功能分析，'
+            '同一模块对应多行页面节点时每行都要保留。原文没有该章节时不要自行新增。'
         ),
         'user': (
             '【文档标题】{{title}}\n\n'
@@ -813,11 +1014,17 @@ BUILTIN_PROMPTS: Dict[str, Dict[str, Any]] = {
             '5. 只能基于给定章节拆解，不要凭常识补充文档没写的功能模块。\n'
             '6. 若输入含图片（界面截图、流程图、原型图、报错截图），直接基于图片内容拆解，'
             '此时依据来自图片而非文字，正文可能只是图片说明，不要因为缺少文字就放弃。\n'
-            '7. 模块命名必须稳定且去重：只使用功能主体名（如「资质管理」「任务池」），'
-            '禁止在名称后追加括号或子页面后缀（如禁止写成「资质管理（我的资质列表）」）。'
-            '若本块内容属于下方【已识别模块清单】中的某项，必须使用清单中完全相同的名称'
-            '（不改写、不加后缀），把内容补充进该模块即可；只有当本块确实出现清单中'
-            '不存在的全新功能时，才新增模块。'
+            '7. **模块命名必须带业务大类前缀，格式为「大类-功能名」**（用半角短横线 - 连接）。'
+            '大类取自【章节路径】里最末一级、描述具体业务对象的标题：去掉「一、二、3.1」这类序号、'
+            '去掉「（Bean Inventory）」这类英文注释，忽略产品名/文档大标题（如「糖米印记」）'
+            '和「功能需求」「背景与目标」这类通用章节名。'
+            '例：章节路径「糖米印记 > 二、豆仓管理（Bean Inventory）」下的「列表」应命名为「豆仓管理-列表」，'
+            '「豆详情页」命名为「豆仓管理-豆详情页」；「三、功能需求 > 3.2 任务看板」下的功能命名为「任务看板-xxx」。'
+            '前缀用于标明功能点所属的业务大类，是强制要求，不可省略；同一大类下所有模块必须用相同前缀。'
+            '功能名部分只保留功能主体（如「列表」「豆详情页」），禁止在末尾追加括号或子页面后缀'
+            '（如禁止写成「豆仓管理-列表（筛选）」）。'
+            '命名必须稳定且去重：若本块内容属于下方【已识别模块清单】中的某项，必须使用清单中完全相同的名称'
+            '（不改写、不加后缀），把内容补充进该模块即可；只有当本块确实出现清单中不存在的全新功能时，才新增模块。'
             '8. **拆解粒度：每个独立页面或独立功能点应作为单独模块，禁止把多个不同页面合并成'
             '一个笼统的顶层模块**。判断依据：PRD 里每个「### 小标题」通常对应一个独立页面/功能点'
             '（如「任务看板」「创建任务」「任务详情」「任务池」「我的共创」「分成说明」应各自成模块）；'
@@ -841,7 +1048,7 @@ BUILTIN_PROMPTS: Dict[str, Dict[str, Any]] = {
         'output_schema': {
             'modules': [
                 {
-                    'module': '模块名',
+                    'module': '业务大类-功能名（如「豆仓管理-列表」，大类取章节标题去掉序号/英文注释）',
                     'summary': '这个模块做什么（一句话）',
                     'main_flow': ['用户打开小程序首页', '点击「我的相册」入口进入相册列表'],
                     'explicit_rules': [

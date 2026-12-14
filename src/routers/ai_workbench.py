@@ -37,6 +37,7 @@ from src.ai import runner
 from src.ai import schema as schema_mod
 from src.ai import settings as settings_mod
 from src.ai import sqlgen as sqlgen_mod
+from src.services import figma_manifest as figma_manifest_mod
 from src.ai.errors import AIConfigError, AIError, AIQuotaError, AISchemaError, AIUpstreamError
 from src.comment import MySqlconection, yaml_data
 from src.routers.auth import parse_token
@@ -2190,11 +2191,13 @@ def adopt_drafts(request: Request, data: DraftAction):
                 new_id = _insert_id(
                     db,
                     'INSERT INTO test_cases (project_id, module, function_point, priority, pre_condition, '
-                    'steps, expected_result, remark, status, is_del, creator_id, ai_generated, ai_draft_id) '
-                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,1,0,%s,1,%s)',
+                    'steps, expected_result, remark, status, is_del, creator_id, ai_generated, ai_draft_id, '
+                    'case_type) '
+                    'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,1,0,%s,1,%s,%s)',
                     (data.project_id, d.get('module') or '', d.get('function_point') or '',
                      d.get('priority') or 2, d.get('pre_condition') or '', d.get('case_steps') or '',
-                     d.get('expected_result') or '', d.get('remark') or '', uid, d['id']),
+                     d.get('expected_result') or '', d.get('remark') or '', uid, d['id'],
+                     str(d.get('case_type') or '')[:32]),
                 )
                 db.execute_update(
                     'UPDATE ai_case_drafts SET status = 1, adopt_case_id = %s, adopt_project_id = %s, '
@@ -2553,6 +2556,7 @@ class CaseFromTextReq(BaseModel):
     module: str = ''
     function_point: str = ''
     model_id: Optional[int] = None
+    count: int = 1   # 一次生成候选条数；默认 1 保持向后兼容，前端批量回填传 5
 
 
 class CaseSuggestReq(BaseModel):
@@ -2630,6 +2634,23 @@ def case_from_text(request: Request, data: CaseFromTextReq):
                 rows = db.execute_query(
                     'SELECT cate_name FROM test_case_project WHERE id = %s', (data.project_id,))
                 project_name = rows[0]['cate_name'] if rows else ''
+            count = max(1, min(10, int(getattr(data, 'count', 1) or 1)))
+            # 基于当前 prompt（尊重 DB 自定义）覆写文案，让模型一次产出 count 条不同场景用例；
+            # 不改全局 prompt 库，仅本次调用生效。
+            prompt_override = None
+            if count > 1:
+                base = prompt_mod.get_prompt(db, 'case_from_text', uid)
+                prompt_override = dict(base)
+                sys_txt = base.get('system') or ''
+                sys_txt += (
+                    '\n【本次批量要求】请针对同一需求，生成 %d 条**场景互不重复**的测试用例，'
+                    '覆盖正常流程 / 边界值 / 异常输入 / 权限或状态限制等不同角度；'
+                    'cases 数组必须包含 %d 个对象，不要只生成一条。' % (count, count)
+                )
+                prompt_override['system'] = sys_txt
+                user_txt = base.get('user') or ''
+                user_txt += '\n请输出 %d 条用例，放入 cases 数组。' % count
+                prompt_override['user'] = user_txt
             result = runner.run_structured(
                 db, uid, biz_type='case_from_text', prompt_code='case_from_text',
                 prompt_vars={
@@ -2638,17 +2659,19 @@ def case_from_text(request: Request, data: CaseFromTextReq):
                     'function_point': data.function_point or '未指定',
                     'text': data.text or '',
                 },
-                list_key='cases', item_model=schema_mod.CaseFromTextItem, limit=1,
-                model_id=data.model_id,
+                list_key='cases', item_model=schema_mod.CaseFromTextItem, limit=count,
+                model_id=data.model_id, prompt_override=prompt_override,
             )
             items = result['items']
             if not items:
                 raise HTTPException(status_code=422, detail='未能从描述中解析出结构化用例，请补充更具体的描述')
             return _ok({
-                'case': items[0],
+                'case': items[0],          # 向后兼容：单条调用方仍取 case
+                'cases': items,            # 新增：完整候选列表
+                'count': len(items),
                 'dropped': result['dropped'],
                 'model': result['model'],
-            }, '已生成结构化用例')
+            }, '已生成 %d 条结构化用例' % len(items))
     except HTTPException:
         raise
     except AIError as e:
@@ -2937,6 +2960,11 @@ async def upload_requirement(request: Request, files: List[UploadFile] = File(..
                  text, json.dumps(images, ensure_ascii=False) if images else None,
                  len(images), uid),
             )
+            # PRD 里的 Figma 映射声明同步到绑定表；解析失败不阻断需求上传。
+            try:
+                figma_manifest_mod.sync_bindings(db, new_id, text)
+            except Exception as fe:
+                logger.warning('[figma-manifest] 需求 %s 解析 Figma 映射失败：%s', new_id, fe)
             blocks = len(docs_mod.split_blocks(text)) + len(images)
             return _ok({'id': new_id, 'title': title, 'project_id': pid,
                         'chars': len(text), 'images': len(images), 'blocks': blocks},
@@ -3048,6 +3076,11 @@ def create_requirement_from_text(request: Request, data: ReqCreateFromTextReq):
                 'content_text, source_images, img_count, status, run_by) '
                 'VALUES (%s,%s,2,%s,%s,NULL,0,0,%s)',
                 (data.project_id, title, json.dumps([], ensure_ascii=False), text, uid))
+            # 整理页「一键分析」同样要带上 PRD 里的 Figma 映射；失败不阻断分析。
+            try:
+                figma_manifest_mod.sync_bindings(db, req_id, text)
+            except Exception as fe:
+                logger.warning('[figma-manifest] 需求 %s 解析 Figma 映射失败：%s', req_id, fe)
 
             # 提交前回收僵尸任务（与 analyse-async 同口径），避免僵尸被复用
             db.execute_update(
@@ -3225,12 +3258,57 @@ def _block_has_body(text: str) -> bool:
     return False
 
 
+#: 不纳入需求分析的 PRD 章节标题（归一化后「精确匹配」，非包含匹配）。
+#: 这些是描述性/过程性章节，不含可测试功能点，送进模型只会浪费 token 并可能被
+#: 误当成模块/规则。对应整理模板的「一、背景与目标」「二、角色与范围」「七、待确认事项」。
+#: 需要调整排除范围时，只改这个集合即可。
+_EXCLUDED_PRD_SECTIONS = {
+    '背景与目标', '背景目标', '背景及目标', '背景',
+    '角色与范围', '角色范围', '角色和范围', '角色与权限',
+    '待确认事项', '待确认问题', '待确认', '遗留问题', '待定事项',
+}
+# Figma 映射章节是给「界面UI管理」读的元数据，不是功能需求，不送模型拆解。
+_EXCLUDED_PRD_SECTIONS.update(figma_manifest_mod.MAPPING_SECTION_TITLES)
+
+
+def _norm_prd_section_title(title: str) -> str:
+    """归一化章节标题：去左括号、序号、右括号/分隔符、括号注释、空白。"""
+    s = (title or '').strip()
+    s = re.sub(r'^[（(]\s*', '', s)
+    s = re.sub(r'^[一二三四五六七八九十百\d]+\s*[、.．)）:：]?\s*', '', s)
+    s = re.sub(r'[（(][^）)]*[）)]', '', s)
+    return re.sub(r'[\s\u3000]+', '', s)
+
+
+def _is_excluded_prd_section(block: Dict[str, Any]) -> bool:
+    """切块是否属于不纳入分析的 PRD 章节。
+
+    只扫 section_path 的标题层级（不扫正文），避免正文提到「待确认」就把整个
+    功能块误删。任一级标题归一化后「精确命中」排除集合才排除；「角色与范围配置」
+    这类功能点因不等于集合里的标题，不会被误伤。
+    """
+    if not isinstance(block, dict):
+        return False
+    path = str(block.get('section_path') or '')
+    for part in path.split(' > '):
+        if _norm_prd_section_title(part) in _EXCLUDED_PRD_SECTIONS:
+            return True
+    return False
+
+
 def _load_req_blocks(db, req: Dict[str, Any], max_blocks: int):
     """切块 + 图片块，返回 (used_blocks, blocks_total, skipped)"""
     text_blocks = docs_mod.split_blocks(req.get('content_text') or '')
     # 过滤空壳块：只有标题/分隔线、无实质正文的块不送模型，避免模型把文档大标题
     # 当成功能模块拆解（如「# 糖米印记 · 共创功能」产出空的「共创功能」模块）。
+    before = len(text_blocks)
     text_blocks = [b for b in text_blocks if _block_has_body(b.get('text') or '')]
+    # 排除不纳入分析的 PRD 章节（背景与目标 / 角色与范围 / 待确认事项）
+    text_blocks = [b for b in text_blocks if not _is_excluded_prd_section(b)]
+    excluded_sections = before - len(text_blocks)
+    if excluded_sections:
+        logger.info('[需求切块] 排除描述性章节块 %d 个（req=%s）', excluded_sections,
+                    req.get('id'))
     raw_imgs = req.get('source_images') or '[]'
     try:
         img_list = json.loads(raw_imgs) if isinstance(raw_imgs, str) else (raw_imgs or [])

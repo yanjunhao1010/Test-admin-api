@@ -31,7 +31,7 @@ from fastapi.security import APIKeyHeader  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
-from routers import testcases, AIS, taskcases, users, uploadfiles, rbac, menus, auth, defects, automation, ai_workbench, home, notifications, system, departments, travel, kb, devprocess, product_points, code_watch  # noqa: E402
+from routers import testcases, AIS, taskcases, users, uploadfiles, rbac, menus, auth, defects, automation, ai_workbench, home, notifications, system, departments, travel, kb, devprocess, product_points, code_watch, app_auto, figma_ui  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -160,6 +160,10 @@ app.include_router(devprocess.router, prefix='/api', dependencies=[Depends(verif
 app.include_router(product_points.router, prefix='/api', dependencies=[Depends(verify_api_key)])
 # 代码变更影响分析：监听 dev 分支 → 静态分析影响面 → 输出回归范围与建议（只读，不执行用例）
 app.include_router(code_watch.router, prefix='/api', dependencies=[Depends(verify_api_key)])
+# APP 自动化：设备中心 / 用例 / 套件 / 异步试跑 / 执行报告（后端直驱本机 USB 真机）
+app.include_router(app_auto.router, prefix='/api', dependencies=[Depends(verify_api_key)])
+# 界面UI管理：Figma 节点树拉取 + 归一化 + 截图 + 快照落库
+app.include_router(figma_ui.router, prefix='/api', dependencies=[Depends(verify_api_key)])
 # 允许跨域的前端来源：通过环境变量 CORS_ORIGINS 配置（英文逗号分隔）。
 # 未配置时回退到本地开发地址，保证本地开发体验不变。
 CORS_ORIGINS = [

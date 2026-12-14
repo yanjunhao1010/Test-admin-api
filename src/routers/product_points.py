@@ -1010,6 +1010,35 @@ async def list_points(pageNo: int = 1, pageSize: int = 20, process_id: int = 0,
                         tp_unspec_map[x['pfp_id']] = tp_unspec_map.get(x['pfp_id'], 0) + 1
                     cov_map[x['pfp_id']] = s
                     tp_cnt_map.setdefault(x['pfp_id'], {})
+                # P2/F14：APP 自动化用例走独立桥表 app_point_cases（避免与 test_cases.id 撞号），
+                # 覆盖口径与上面完全一致；表未建时降级，不影响原有统计。
+                try:
+                    app_cnts = db.execute_query(
+                        f"SELECT pfp_id, COUNT(*) c FROM app_point_cases "
+                        f"WHERE pfp_id IN ({ph2}) AND is_del=0 GROUP BY pfp_id",
+                        tuple(ids),
+                    )
+                    for x in app_cnts or []:
+                        cnt_map[x['pfp_id']] = cnt_map.get(x['pfp_id'], 0) + int(x['c'] or 0)
+                    app_links = db.execute_query(
+                        f"SELECT pfp_id, tp_indexes FROM app_point_cases "
+                        f"WHERE pfp_id IN ({ph2}) AND is_del=0",
+                        tuple(ids),
+                    )
+                    for x in app_links or []:
+                        s = set(cov_map.get(x['pfp_id'], set()))
+                        idxs = _parse_tp_indexes(x['tp_indexes'])
+                        if idxs:
+                            s.update(idxs)
+                            cm = tp_cnt_map.setdefault(x['pfp_id'], {})
+                            for i in idxs:
+                                cm[i] = cm.get(i, 0) + 1
+                        else:
+                            tp_unspec_map[x['pfp_id']] = tp_unspec_map.get(x['pfp_id'], 0) + 1
+                        cov_map[x['pfp_id']] = s
+                        tp_cnt_map.setdefault(x['pfp_id'], {})
+                except Exception as e:
+                    logger.warning('APP用例覆盖率统计失败（已降级）: %s', e)
                 for r in rows:
                     r['link_count'] = cnt_map.get(r['id'], 0)
                     total_tp = len(r['tp_items'])

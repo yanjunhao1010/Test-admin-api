@@ -17,3 +17,5 @@ bcrypt==5.0.0           # src/routers/users.py（用户密码哈希，与库中�
 apscheduler==3.11.3     # src/scheduler.py 接口自动化定时调度（AsyncIOScheduler + cron）
 tzlocal==5.4.4          # apscheduler 时区探测依赖
 python-multipart==0.0.9 # FastAPI 文件上传表单解析（缺失时 import main 直接 RuntimeError）
+uiautomator2>=3.2.0     # src/drivers/u2_driver.py APP自动化驱动（后端直驱本机 USB 真机，仅 Android）
+                        # 注意：需真机已授权 USB 调试并跑过 python -m uiautomator2 init；adb 需在 PATH
